@@ -3,52 +3,138 @@
 
 #include <stdint.h>
 
-// ---------------------------------------------------------
-//  DEFINES
-// ---------------------------------------------------------
-#define MAX_TELNET_SESSIONS  2            // Max simultaneous telnet sessions (sockets). PLEASE CHECK 'BUFFER SIZE DEFS AND MASKS' section
-
-#define TELNET_SPECIAL_CMDS   "\r\nCommands available with Z80 in RUN state\r\n" \
-                                "(\"E\" and \"R\" always enabled):\r\n\r\n" \
-                                "[pwd]M  Back to Main Menu\r\n" \
-                                "[pwd]Z  Z80 Hard Reset\r\n" \
-                                "[pwd]I  Enable Tick INT\r\n" \
-                                "[pwd]D  Disable Tick INT\r\n" \
-                                "[pwd]E  Ethernet Reinit\r\n" \
-                                "[pwd]R  Board Hard Reset\r\n\r\n"
-
-#define TELNET_BUF_SIZE         1536      // software FIFO size
-#define ZOMBIE_TIMEOUT          2400000UL // 40 minutes base timeout
-
 #define NETCFG_MAGIC            42
 #define NETCFG_SOCK0_PWDLEN     20
 
-#define PROXYIPBUF_LEN          15
-
+// ---------------------------------------------------------
+//  DEFINIZIONI HARDWARE
+// ---------------------------------------------------------
 #define ETH_CS_                 11        // PD3 pin 17   ETH SPI CHIP SELECT (active low)
 #define ETH_CS_PORT             PORTD     // ETH_CS_ port register
 #define ETH_CS_PIN              3
+
+#define ETH_SELECT()            (ETH_CS_PORT &= ~(1 << ETH_CS_PIN))
+#define ETH_DESELECT()          (ETH_CS_PORT |=  (1 << ETH_CS_PIN))
 
 #define SS_                     4         // PB4 pin 5    SD SPI CHIP SELECT (active low)
 #define SS_PORT                 PORTB     // SS_ port register
 #define SS_PINPORT              PINB      // SS_ physical electrical pin state register
 #define SS_PIN                  4
 
-#define CMD_IDLE                0
-#define CMD_MAIN_MENU           1
-#define CMD_Z80_RESET           2
-#define CMD_ENABLE_TICK_INT     3
-#define CMD_DISABLE_TICK_INT    4
+// ---------------------------------------------------------
+//  W5500 COMMON REGISTERS
+// ---------------------------------------------------------
+#define MR                  0x0000
+#define GAR0                0x0001
+#define SUBR0               0x0005
+#define SHAR0               0x0009
+#define SIPR0               0x000F
+#define RTR0                0x0019                        // Retry Time-value Register (MSB)
+#define RCR                 0x001B                        // Retry Count Register
+// ---------------------------------------------------------
+//  SOCKET REGISTERS
+// ---------------------------------------------------------
+#define Sn_MR               0x0000
+#define Sn_CR               0x0001
+#define Sn_SR               0x0003
+#define Sn_PORT             0x0004
+#define Sn_DIPR             0x000C
+
+#define Sn_RXBUF_SIZE       0x001E
+#define Sn_TXBUF_SIZE       0x001F
+
+#define Sn_TX_FSR           0x0020
+#define Sn_TX_RD            0x0022
+#define Sn_TX_WR            0x0024
+
+#define Sn_RX_RSR           0x0026
+#define Sn_RX_RD            0x0028
+#define Sn_RX_WR            0x002A
+
+#define Sn_KPALVTR          0x002F
 
 // ---------------------------------------------------------
-//  BITS IN 'telnet_flags'
+//  BUFFER SIZE DEFS AND MASKS
+//  2 SOCKET: MAX 8KB;
+//  4 SOCKET: MAX 4KB;
+//  8 SOCKET: MAX 2KB.
 // ---------------------------------------------------------
-#define TFLAG_RAW_MODE          1         // '1' = RAW mode active
-#define TFLAG_CON_BRIDGE        2         // '1' = socket 0   : data from/to telnet is treated by IOS as received/sent from/to serial (remote console)
-                                          //     = socket >= 1: data received / sent is also forwarded to socket 0 / serial
-#define TFLAG_DISCONNECT        4         // '1' = client will be dropped
-#define TFLAG_PURGETXONCONN     8         // '1' = TX ring buffer is cleared on new connection
-#define TFLAG_FORCE_NEGO_C_M    0x10      // '1' = calls 'telnet_negotiate_character_mode' on any new connection, regardless of telnet / non telnet client type
+#define S_TXBUF_MASK       0x0FFF                         // 4KB
+#define S_RXBUF_MASK       0x0FFF                         // 4KB
+#define BUF_SIZE_4K         0x04
+
+// ---------------------------------------------------------
+//  BLOCK SELECT PER SOCKET n
+// ---------------------------------------------------------
+//#define S_REG(sn)   (((uint8_t)(sn) << 2) + 1)
+//#define S_TXB(sn)   (((uint8_t)(sn) << 2) + 2)
+//#define S_RXB(sn)   (((uint8_t)(sn) << 2) + 3)
+
+#define S_REG(sn)   ((((uint8_t)(sn) << 2) + 1) << 3)
+#define S_TXB(sn)   ((((uint8_t)(sn) << 2) + 2) << 3)
+#define S_RXB(sn)   ((((uint8_t)(sn) << 2) + 3) << 3)
+/*
+  00000 Selects Common Register.
+  00001 Selects Socket 0 Register
+  00010 Selects Socket 0 TX Buffer
+  00011 Selects Socket 0 RX Buffer
+  00100 Reserved
+  00101 Selects Socket 1 Register
+  00110 Selects Socket 1 TX Buffer
+  00111 Selects Socket 1 RX Buffer
+  01000 Reserved
+  [...]
+  11101 Selects Socket 7 Register
+  11110 Selects Socket 7 TX Buffer
+  11111 Selects Socket 7 RX Buffer
+
+  Prima della trasmissione del byte, questi valori vengono shiftati << 3, portando a questi indirizzi finali sul byte SPI:
+
+  Socket 0: Registers=0x08, TX=0x10, RX=0x18
+  Socket 1: Registers=0x28, TX=0x30, RX=0x38
+  Socket 2: Registers=0x48, TX=0x50, RX=0x58
+  Socket 3: Registers=0x68, TX=0x70, RX=0x78
+  Socket 4: Registers=0x88, TX=0x90, RX=0x98
+  Socket 5: Registers=0xA8, TX=0xB0, RX=0xB8
+  Socket 6: Registers=0xC8, TX=0xD0, RX=0xD8
+  Socket 7: Registers=0xE8, TX=0xF0, RX=0xF8
+
+  Pertanto definiamo le costanti gia' shiftate << 3 nella formula, cosi' risparmiamo di farlo fare al processore.
+*/
+
+// ---------------------------------------------------------
+// Socket Status Register values (Sn_SR)
+// ---------------------------------------------------------
+#define SOCK_CLOSED         0x00
+#define SOCK_INIT           0x13
+#define SOCK_LISTEN         0x14
+#define SOCK_SYNSENT        0x15
+#define SOCK_SYNRECV        0x16
+#define SOCK_ESTABLISHED    0x17
+#define SOCK_FIN_WAIT       0x18
+#define SOCK_CLOSING        0x1A
+#define SOCK_TIME_WAIT      0x1B
+#define SOCK_CLOSE_WAIT     0x1C
+#define SOCK_LAST_ACK       0x1D
+#define SOCK_UDP            0x22
+#define SOCK_IPRAW          0x32
+#define SOCK_MACRAW         0x42
+#define SOCK_PPPOE          0x5F
+
+// ---------------------------------------------------------
+// Socket Command Register values (Sn_CR)
+// ---------------------------------------------------------
+#define CR_OPEN             0x01
+#define CR_LISTEN           0x02
+#define CR_DISCON           0x08
+#define CR_CLOSE            0x10
+#define CR_SEND             0x20
+#define CR_RECV             0x40
+
+// ---------------------------------------------------------
+// Socket Mode Register values (Sn_MR)
+// ---------------------------------------------------------
+#define MR_TCP              0x01
 
 // ---------------------------------------------------------
 // STRUCTURES
@@ -68,50 +154,18 @@ struct NetConfig {                        // check EE available space (EEPROM_NE
     uint8_t magic;
 };
 
-// Struttura sessione TELNET (multi-socket)
-typedef struct {
-    uint8_t   sn;                         // socket number (0..7)
-    uint16_t  port;                       // TCP port
-
-    uint8_t   last_state;                 // SOCK_*
-    uint8_t   telnet_cmd_state;
-    uint8_t   telnet_flags;
-    uint8_t   iac_state;
-    uint8_t   last_iac_cmd;
-    uint8_t   is_telnet;
-    uint8_t   send_banner;
-    uint8_t   send_iac;
-    uint8_t   send_mini_iac;
-
-    // timeout
-    uint32_t  last_rx_time;
-    uint32_t  timeout_val;
-
-    // FIFO RX/TX
-    uint8_t   rx_buf[TELNET_BUF_SIZE];
-    uint16_t  rx_head;
-    uint16_t  rx_tail;
-
-    uint8_t   tx_buf[TELNET_BUF_SIZE];
-    uint16_t  tx_head;
-    uint16_t  tx_tail;
-
-    uint8_t   remoteIP[4];
-
-    // proxy message parser state machine (real caller IP)
-    uint8_t proxy_state;                  // 0 = IDLE, 1 = PARSING, 2 = DONE
-    uint8_t proxy_ptr;
-    uint8_t proxy_space_count;
-    char proxy_ip_buf[PROXYIPBUF_LEN + 1];
-} TelnetSession;
-
 // ---------------------------------------------------------
 //  PUBLIC FUNCTION PROTOTYPES
 // ---------------------------------------------------------
 void w5500_check(void);
 void w5500_init(void);
-void telnet_handler(void);
-void telnet_tx_push(uint8_t, uint8_t);
-bool telnetClientConnected(uint8_t);
+bool w5500_software_reset(void);
+uint8_t wizRead(uint16_t, uint8_t);
+uint16_t wizRead16(uint16_t, uint8_t);
+void wizBurstRead(uint16_t, uint8_t, uint8_t *, uint16_t);
+void wizWrite(uint16_t, uint8_t block, uint8_t);
+void wizWrite16(uint16_t, uint8_t block, uint16_t);
+void wizBurstWrite(uint16_t, uint8_t, const uint8_t *, uint16_t);
+
 
 #endif

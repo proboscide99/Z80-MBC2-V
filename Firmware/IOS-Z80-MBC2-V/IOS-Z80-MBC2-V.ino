@@ -1,6 +1,6 @@
 /* ------------------------------------------------------------------------------
 
-S220718-R280926 - HW ref: A060126
+S220718-R211126 - HW ref: A060126
 
 Based on original Z80-MBC2 project version S220718-R290823 IOS
 
@@ -249,6 +249,14 @@ S071225-R020826   Bugfix: F-RAM now initialized before OLED (to properly display
 S071225-R130826   Minor changes to the Network Configuration menu'
 
 S071225-R280926   The 'w5500_socket_listen()' routine now drops any byte that could be in the circular RX buffer when previous connection is closed by the client
+                  44810, 13554
+
+S071225-R181126   Telnet specific functions moved to a separate source code to simplify implementation of other protocols
+                  44814, 13554
+
+S071225-R211126   Serial prints and consolePrint strings moved to flash to reduce ram usage
+                  44622, 9648
+
 
 Tempi pre-modifiche BUSACK controllo pin @8MHz:
 
@@ -278,7 +286,7 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 
 #define   HW_REV        "A060126"
 #define   IO_SUBS_BEGIN "S071225"
-#define   IO_SUBS_END   "R280926"
+#define   IO_SUBS_END   "R211126"
 
 // ------------------------------------------------------------------------------
 //
@@ -485,10 +493,12 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 // ------------------------------------------------------------------------------
 
 #include <avr/pgmspace.h>                 // Needed for PROGMEM
+#include "misc.h"
 #include "Wire.h"                         // Needed for I2C bus
 #include <EEPROM.h>                       // Needed for internal EEPROM R/W
 #include "PetitFS.h"                      // Light handler for FAT16 and FAT32 filesystems on SD
 // ethernet
+#include "telnet.h"
 #include "w5500.h"
 // display
 #include "sh1106.h"
@@ -560,6 +570,7 @@ const byte  boot_A_[] PROGMEM = {         // Payload A image (S200718 iLoad)
 
 const byte * const flahBootTable[1] PROGMEM = {boot_A_}; // Payload pointers table (flash)
 
+#define consolePrint_P(fmt, ...) _consolePrint_P(PSTR(fmt), ##__VA_ARGS__)
 
 // ------------------------------------------------------------------------------
 //  STRUCTURES
@@ -694,7 +705,7 @@ byte          gpioPortB_M = 0;
 //  FUNCTION PROTOTYPES
 // ------------------------------------------------------------------------------
 
-void consolePrint(const char *, ...);
+//void consolePrint(const char *, ...);
 void SetRAMBank(uint8_t);
 void LoadNetworkConfig(void);
 void printMsg1(void);
@@ -739,6 +750,7 @@ void FlushSerials(void);
 void Z80_async_reset(void);
 uint8_t Read_FRAM(uint16_t, uint8_t *, uint8_t);
 uint8_t Write_FRAM(uint16_t, uint8_t *, uint8_t);
+void w5500_init(void);
 
 // ------------------------------------------------------------------------------
 
@@ -822,7 +834,7 @@ void setup()
     Read_FRAM(0, b, 16);
     Serial.print("F_RAM: 0000");
     for (byte i = 0; i < 16; ++i)
-      Serial.printf(" %02X", b[i]);
+      SERIAL_PRINTF(" %02X", b[i]);
     Serial.println("");
 */
   }
@@ -1004,106 +1016,106 @@ void sysMenu(uint8_t bootm)
   //   or an invalid bootMode code was read from internal EEPROM
   {
     uint8_t inCh;
-    consolePrint("IOS: Select boot mode or system parameters:\r\n");
+    consolePrint_P("IOS: Select boot mode or system parameters:\r\n");
     do
     {
       // Print some system information
-      consolePrint("\r\n\nZ80_MBC2-V - %s\r\nIOS - I/O Subsystem - %s-%s\r\n\r\n", HW_REV, IO_SUBS_BEGIN, IO_SUBS_END);
+      consolePrint_P("\r\n\nZ80_MBC2-V - %s\r\nIOS - I/O Subsystem - %s-%s\r\n\r\n", HW_REV, IO_SUBS_BEGIN, IO_SUBS_END);
 
       // Print if the input serial buffer is 128 bytes wide (this is needed for xmodem protocol support)
-      if (SERIAL_RX_BUFFER_SIZE >= 128) consolePrint("IOS: Found extended serial Rx buffer (%u bytes)\r\n", SERIAL_RX_BUFFER_SIZE);
+      if (SERIAL_RX_BUFFER_SIZE >= 128) consolePrint_P("IOS: Found extended serial Rx buffer (%u bytes)\r\n", SERIAL_RX_BUFFER_SIZE);
 
       // Print the Z80 clock speed
       float freq = (float)F_CPU/(2000000L*(clockDivider+1));
-      consolePrint("IOS: Z80 clock set at %d.%02d MHz\r\n", (int)freq, (int)((freq - (int)freq) * 100));
+      consolePrint_P("IOS: Z80 clock set at %d.%02d MHz\r\n", (int)freq, (int)((freq - (int)freq) * 100));
 
       // Print RTC and GPIO informations if found
       if (rtcData.foundRTC)
       {
-        consolePrint("IOS: Found RTC DS3231 Module (");
+        consolePrint_P("IOS: Found RTC DS3231 Module (");
         printDateTime(&rtcData);
-        consolePrint(" T=%dC)\r\n", (int8_t)rtcData.tempC);
+        consolePrint_P(" T=%dC)\r\n", (int8_t)rtcData.tempC);
 
         if (rtcData.OscStopFlag)
-          consolePrint("IOS: RTC CLOCK POWER FAILED: DATA IS UNRELIABLE!\r\n");
+          consolePrint_P("IOS: RTC CLOCK POWER FAILED: DATA IS UNRELIABLE!\r\n");
       }
       
-      if (moduleGPIO) consolePrint("IOS: Found GPE Option\r\n");
+      if (moduleGPIO) consolePrint_P("IOS: Found GPE Option\r\n");
 
-      if (fRam_ok) consolePrint("IOS: Found F-Ram Option (CY15E064J / FM24C64B)\r\n");
+      if (fRam_ok) consolePrint_P("IOS: Found F-Ram Option (CY15E064J / FM24C64B)\r\n");
 
       // Print ethernet info if found
       if (eth_ok)
       {
-        consolePrint("IOS: Found W5500 ethernet controller (%u.%u.%u.%u)\r\n",
+        consolePrint_P("IOS: Found W5500 ethernet controller (%u.%u.%u.%u)\r\n",
             netcfg.ip[0], netcfg.ip[1], netcfg.ip[2], netcfg.ip[3]);
       }
 
       // Print CP/M Autoexec on cold boot status
-      consolePrint("IOS: CP/M Autoexec is ");
+      consolePrint_P("IOS: CP/M Autoexec is ");
       if (autoexecFlag)
-        consolePrint("ON");
+        consolePrint_P("ON");
       else
-        consolePrint("OFF");
+        consolePrint_P("OFF");
 
-      consolePrint("\r\nIOS: Remember last Menu Selection is ");
-      if (rememberLastSel) consolePrint("ON");
-      else consolePrint("OFF");
+      consolePrint_P("\r\nIOS: Remember last Menu Selection is ");
+      if (rememberLastSel) consolePrint_P("ON");
+      else consolePrint_P("OFF");
 
-      consolePrint("\r\nIOS: Z80 watchdog reset counter");
+      consolePrint_P("\r\nIOS: Z80 watchdog reset counter");
       if (fRam_ok)
-        consolePrint(" (F-RAM)");
-      consolePrint(": %lu", Z80wdog_counters.count);
+        consolePrint_P(" (F-RAM)");
+      consolePrint_P(": %lu", Z80wdog_counters.count);
       if (Z80wdog_counters.count == 0)
-        consolePrint("\r\n");
+        consolePrint_P("\r\n");
       else
-        consolePrint(" (%02u/%02u/%02u %02u:%02u:%02u)\r\n",
+        consolePrint_P(" (%02u/%02u/%02u %02u:%02u:%02u)\r\n",
             Z80wdog_counters.day, Z80wdog_counters.month, Z80wdog_counters.year,
             Z80wdog_counters.hours, Z80wdog_counters.minutes, Z80wdog_counters.seconds);
 
       FlushSerials();                                                         // flush serial (always) and telnet (if bridge is enabled)
 
-      consolePrint("\r\n");
+      consolePrint_P("\r\n");
       if (bootMode <= maxBootMode)
       // Previous valid boot mode read, so enable '0' selection
       {
         minBootChar = '0';
-        consolePrint(" 0: Recall Last Selection (%u)\r\n", bootMode + 1);
+        consolePrint_P(" 0: Recall Last Selection (%u)\r\n", bootMode + 1);
       }
-      consolePrint(" 1: Basic\r\n");
-      consolePrint(" 2: Forth\r\n");
-      consolePrint(" 3: Load/set OS ");
+      consolePrint_P(" 1: Basic\r\n");
+      consolePrint_P(" 2: Forth\r\n");
+      consolePrint_P(" 3: Load/set OS ");
       printOsName(diskSet);
-      consolePrint("\r\n 4: Autoboot\r\n");
-      consolePrint(" 5: iLoad\r\n");
-      consolePrint(" 6: Change Z80 clock speed\r\n");
-      consolePrint(" 7: Toggle CP/M Autoexec   (->");
-      if (!autoexecFlag) consolePrint("ON");
-      else consolePrint("OFF");
-      consolePrint(")\r\n");
-      consolePrint(" 8: Set serial port speed  (%lu)\r\n", baudIndex[EEPROM.read(EE_SERBAUD_ADDR)]);
-      consolePrint(" 9: Set Initial RAM Bank   (%u)", currentBank);
+      consolePrint_P("\r\n 4: Autoboot\r\n");
+      consolePrint_P(" 5: iLoad\r\n");
+      consolePrint_P(" 6: Change Z80 clock speed\r\n");
+      consolePrint_P(" 7: Toggle CP/M Autoexec   (->");
+      if (!autoexecFlag) consolePrint_P("ON");
+      else consolePrint_P("OFF");
+      consolePrint_P(")\r\n");
+      consolePrint_P(" 8: Set serial port speed  (%lu)\r\n", baudIndex[EEPROM.read(EE_SERBAUD_ADDR)]);
+      consolePrint_P(" 9: Set Initial RAM Bank   (%u)", currentBank);
       if (currentBank != DEFAULT_RAM_BANK)
-        consolePrint(" (WARNING: default is %u)", DEFAULT_RAM_BANK);
-      consolePrint("\r\n");
-      consolePrint(" A: Toggle Remember Sel.   (->");
-      if (!rememberLastSel) consolePrint("ON)");
-      else consolePrint("OFF)");
-      consolePrint("\r\n");
+        consolePrint_P(" (WARNING: default is %u)", DEFAULT_RAM_BANK);
+      consolePrint_P("\r\n");
+      consolePrint_P(" A: Toggle Remember Sel.   (->");
+      if (!rememberLastSel) consolePrint_P("ON)");
+      else consolePrint_P("OFF)");
+      consolePrint_P("\r\n");
       // If RTC module is present add a menu choice
       if (rtcData.foundRTC)
       {
-        consolePrint(" B: Set RTC time/date\r\n");
+        consolePrint_P(" B: Set RTC time/date\r\n");
         maxSelChar = '9'+2;
       }
       if (eth_ok)
       {
-        consolePrint(" C: Change Network Settings\r\n");
+        consolePrint_P(" C: Change Network Settings\r\n");
         maxSelChar = '9'+3;
       }
 
       // Ask a choice
-      consolePrint("\r\nEnter your choice >");
+      consolePrint_P("\r\nEnter your choice >");
       do
       {
         inChar = WaitAndBlink(CHECK);
@@ -1119,7 +1131,7 @@ void sysMenu(uint8_t bootm)
         sh1106_contrast(0);                                                   // spegne il display
 
       if (inChar != 13)
-        consolePrint("%c  Ok\r\n", inChar);
+        consolePrint_P("%c  Ok\r\n", inChar);
 
       // Make the selected action for the system parameters choice
       switch (inChar)
@@ -1131,14 +1143,14 @@ void sysMenu(uint8_t bootm)
           {
             // Print the OS name of the next Disk Set
             iCount = (byte)(iCount + 1) % maxDiskSet;
-            consolePrint("\r ->");
+            consolePrint_P("\r ->");
             printOsName(iCount);
-            consolePrint("                 \r");
+            consolePrint_P("                 \r");
             FlushSerials();                                                   // flush serial (always) and telnet (if bridge is enabled)
             inCh = WaitAndBlink(BLK);                                         // Wait a key
           }
           while ((inCh != 13) && (inCh != 27));                               // Continue until a CR or ESC is pressed
-          consolePrint("\r\n\r\n");
+          consolePrint_P("\r\n\r\n");
           if (inCh == 13)                                                     // Set and store the new Disk Set if required
           {
              diskSet = iCount;
@@ -1165,17 +1177,17 @@ void sysMenu(uint8_t bootm)
           {
             // Print the current serial speed
             iCount = (byte)(iCount + 1) % maxBaudIndex;
-            consolePrint("\r ->%lu   \r", baudIndex[iCount]);
+            consolePrint_P("\r ->%lu   \r", baudIndex[iCount]);
             FlushSerials();                                                   // flush serial (always) and telnet (if bridge is enabled)
             inCh = WaitAndBlink(BLK);                                         // Wait a key
           }
           while ((inCh != 13) && (inCh != 27));                               // Continue until a CR or ESC is pressed
-          consolePrint("\r\n\r\n");
+          consolePrint_P("\r\n\r\n");
           if ((inCh == 13) && (iCount != EEPROM.read(EE_SERBAUD_ADDR)))
           // Store new serial speed index
           {
             EEPROM.update(EE_SERBAUD_ADDR, iCount);
-            consolePrint("Changed speed will be effective after next reboot!\r\n\r\n\n");
+            consolePrint_P("Changed speed will be effective after next reboot!\r\n\r\n\n");
           }
 
         break;
@@ -1219,14 +1231,14 @@ void sysMenu(uint8_t bootm)
   {
     if (currentBank != 0)
     {
-      consolePrint("\r\nOverriding selected bank (%u) to 0\r\n\r\n", currentBank);
+      consolePrint_P("\r\nOverriding selected bank (%u) to 0\r\n\r\n", currentBank);
       currentBank = 0;
       SetRAMBank(0);
     }
 
-    consolePrint("IOS: Current ");
+    consolePrint_P("IOS: Current ");
     printOsName(diskSet);
-    consolePrint("\r\n");
+    consolePrint_P("\r\n");
   }
 
   // ----------------------------------------
@@ -1376,7 +1388,7 @@ void sysMenu(uint8_t bootm)
     while (errCodeSD);
 
     // Read the selected file from SD and load it into RAM until an EOF is reached
-    consolePrint("IOS: Loading boot program (%s)...", fileNameSD);
+    consolePrint_P("IOS: Loading boot program (%s)...", fileNameSD);
 
     telnet_handler();                                                         // flushes FIFO text to telnet client before entering the SD loop
 
@@ -1406,14 +1418,14 @@ void sysMenu(uint8_t bootm)
   else
   // Load from flash
   {
-    consolePrint("IOS: Loading boot program...");
+    consolePrint_P("IOS: Loading boot program...");
     for (word i = 0; i < BootImageSize; i++)
     // Write boot program into external RAM
     {
       loadByteToRAM(pgm_read_byte(BootImage + i));                            // Write current data byte into RAM
     }
   }
-  consolePrint(" Done\r\n");
+  consolePrint_P(" Done\r\n");
 
   // ----------------------------------------
   // Z80 BOOT
@@ -1449,7 +1461,7 @@ void sysMenu(uint8_t bootm)
   #endif
 
   pinMode(CLK, OUTPUT);                                                       // Set OC2 as output and start to output the clock
-  consolePrint("IOS: Z80 is running from now\r\n\r\n");
+  consolePrint_P("IOS: Z80 is running from now\r\n\r\n");
 
   // Display a message (Z80_MBC2-V)
 /*
@@ -1475,6 +1487,32 @@ void sysMenu(uint8_t bootm)
   digitalWrite(RESET_, HIGH);                                                 // Release Z80 from reset and let it run
 
   inTheMenu = 0;
+}
+
+
+// ------------------------------------------------------------
+//  W5500 INIT
+//  Inizializza il chip e i servizi TELNET (ed eventuali altri)
+// ------------------------------------------------------------
+void w5500_init(void)
+{
+  if (!eth_ok)
+    return;
+
+  telnet_struct_init();
+//  ftp_struct_init();
+
+  for (uint8_t i = 0; i < MAX_TELNET_SESSIONS; i++)
+    telnet_disconnect(&telnet_sessions[i]);
+
+  eth_ok = w5500_software_reset();
+
+  if (!eth_ok)
+    return;
+
+  telnet_regs_init();
+
+/* mettere qui apertura porta FTP o altro da inizializzare */
 }
 
 
@@ -1512,6 +1550,7 @@ void SetRAMBank(uint8_t bank)
 // ----------------------------------------
 // PRINTS STRING ON SERIAL AND TELNET FIFO
 // ----------------------------------------
+/*
 void consolePrint(const char *fmt, ...)
 {
   char buf[512];                                                              // maximum message size
@@ -1527,6 +1566,23 @@ void consolePrint(const char *fmt, ...)
     for (int i = 0; i < len; i++)
       telnet_tx_push(0, buf[i]);
   }
+}
+*/
+
+void _consolePrint_P(const char *fmt, ...)
+{
+  FILE console_stdout;
+  fdev_setup_stream(&console_stdout, [](char c, FILE*) -> int {
+    Serial.write(c);
+    if (telnet_sessions->telnet_flags & TFLAG_CON_BRIDGE)
+      telnet_tx_push(0, c);
+    return 0;
+  }, NULL, _FDEV_SETUP_WRITE);
+
+  va_list args;
+  va_start(args, fmt);
+  vfprintf_P(&console_stdout, fmt, args);
+  va_end(args);
 }
 
 
@@ -1550,7 +1606,7 @@ uint8_t Read_FRAM(uint16_t fAddress, uint8_t *buf, uint8_t len)
     *buf++ = Wire.read();
 
 #if DEBUG > 0
-  Serial.printf("[FRAM] Read %u bytes @ %04X\n\r", i, fAddress);
+  SERIAL_PRINTF("[FRAM] Read %u bytes @ %04X\n\r", i, fAddress);
 #endif
 
   return(i);
@@ -1574,7 +1630,7 @@ uint8_t Write_FRAM(uint16_t fAddress, uint8_t *buf, uint8_t len)
   Wire.endTransmission(true);
 
 #if DEBUG > 0
-  Serial.printf("[FRAM] Written %u bytes @ %04X\n\r", i, fAddress);
+  SERIAL_PRINTF("[FRAM] Written %u bytes @ %04X\n\r", i, fAddress);
 #endif
 
   return(i);
@@ -1693,7 +1749,7 @@ void loop()
       {
 #if DEBUG > 0
         if (ioOpcode != 0xFF)
-          consolePrint("[PROTO] WR OPCODE (OUT1), 0x%02X while ioOpcode = 0x%02X, ioByteCnt = %u\r\n", ioData, ioOpcode, ioByteCnt);
+          consolePrint_P("[PROTO] WR OPCODE (OUT1), 0x%02X while ioOpcode = 0x%02X, ioByteCnt = %u\r\n", ioData, ioOpcode, ioByteCnt);
 #endif
 #if DEBUG > 3
         if (ioOpcode != 0xFF)
@@ -1874,7 +1930,7 @@ void loop()
             //         a SELDISK must be performed at first.
 
 #if DEBUG > 2
-            Serial.printf("[SELDISK] %u\r\n", ioData);
+            SERIAL_PRINTF("[SELDISK] %u\r\n", ioData);
 #endif
 
             if (ioData <= maxDiskNum)             // Valid disk number
@@ -1889,7 +1945,7 @@ void loop()
 
 #if DEBUG > 2                                     // 1 (higher level) because may happen when a S.O scans for volumes
             if (diskErr)
-              Serial.printf("[SELDISK] openSD %u error %u\r\n", ioData, diskErr);
+              SERIAL_PRINTF("[SELDISK] openSD %u error %u\r\n", ioData, diskErr);
 #endif
           break;
   
@@ -1928,7 +1984,7 @@ void loop()
             {
               trackSel = (((word) ioData) << 8) | lowByte(trackSel);
 #if DEBUG > 2
-              Serial.printf("[SELTRACK] %u\r\n", trackSel);
+              SERIAL_PRINTF("[SELTRACK] %u\r\n", trackSel);
 #endif
               if ((trackSel < 512) && (sectSel < 32))
               // Sector and track numbers valid
@@ -1945,7 +2001,7 @@ void loop()
 
 #if DEBUG > 1
               if (diskErr)
-                Serial.printf("[SELTRACK] %u error %u\r\n", trackSel, diskErr);
+                SERIAL_PRINTF("[SELTRACK] %u error %u\r\n", trackSel, diskErr);
 #endif
             }
             ioByteCnt++;
@@ -1973,7 +2029,7 @@ void loop()
             //         must be performed
   
 #if DEBUG > 2
-            Serial.printf("[SELSECT] %u\r\n", ioData);
+            SERIAL_PRINTF("[SELSECT] %u\r\n", ioData);
 #endif
 
             sectSel = ioData;
@@ -1991,7 +2047,7 @@ void loop()
 
 #if DEBUG > 1
             if (diskErr)
-              Serial.printf("[SELSECT] %u error %u\r\n", ioData, diskErr);
+              SERIAL_PRINTF("[SELSECT] %u error %u\r\n", ioData, diskErr);
 #endif
           break;
   
@@ -2041,7 +2097,7 @@ void loop()
                                                               //  logical sector address created as TTTTTTTTTSSSSS
 #if DEBUG > 1
                 if (diskErr)
-                  Serial.printf("[WRITESECT] seekSD %u error %u\r\n", ((trackSel << 5) | sectSel), diskErr);
+                  SERIAL_PRINTF("[WRITESECT] seekSD %u error %u\r\n", ((trackSel << 5) | sectSel), diskErr);
 #endif
               }
             }
@@ -2059,7 +2115,7 @@ void loop()
                 if (numWriBytes < 32) diskErr = 19; // Reached an unexpected EOF
 #if DEBUG > 1
                 if (diskErr)
-                  Serial.printf("[WRITESECT] writeSD error %u\r\n", diskErr);
+                  SERIAL_PRINTF("[WRITESECT] writeSD error %u\r\n", diskErr);
 #endif
                 if (ioByteCnt >= 511)
                 // Finalize write operation and check result (if no previous error occurred)
@@ -2072,7 +2128,7 @@ void loop()
                     diskErr = writeSD(NULL, &numWriBytes);
 #if DEBUG > 1
                     if (diskErr)
-                      Serial.printf("[WRITESECT] finalize writeSD %u\r\n", diskErr);
+                      SERIAL_PRINTF("[WRITESECT] finalize writeSD %u\r\n", diskErr);
 #endif
                   }
                   ioOpcode = 0xFF;                // All done. Set ioOpcode = "No operation"
@@ -2145,11 +2201,11 @@ void loop()
               currentBank = ioData;                           // updates 'currentBank'
               BANK_LATCH_PORT &= ~(1 << BANK_LATCH_PIN);      // Locks bank latch (databus latched)
 #if DEBUG > 2
-              consolePrint("[SETBANK] %u\r\n", currentBank);
+              consolePrint_P("[SETBANK] %u\r\n", currentBank);
 #endif
             }
             else
-              consolePrint("[SETBANK] Set %u Ignored", ioData);
+              consolePrint_P("[SETBANK] Set %u Ignored", ioData);
             ioOpcode = 0xFF;                                  // All done. Set ioOpcode = "No operation" (redundant)
           break;
   
@@ -2220,7 +2276,7 @@ void loop()
             // ...................................................................................
 
 #if DEBUG > 1
-            consolePrint("[SETIRQ] %u\r\n", ioData);
+            consolePrint_P("[SETIRQ] %u\r\n", ioData);
 #endif
             Z80IntRx = ioData & 1;                      // Enable/disable the Systick IRQ generation
             Z80IntSysTick = (ioData & (1 << 1)) >> 1;   // Enable/disable the Serial Rx IRQ generation
@@ -2240,7 +2296,7 @@ void loop()
             // NOTE: If the time is 0, the set operation is ignored.
 
 #if DEBUG > 1
-            consolePrint("[SETTICK] %u\r\n", ioData);
+            consolePrint_P("[SETTICK] %u\r\n", ioData);
 #endif
             if (ioData >0) sysTickTime = ioData;
           break;
@@ -2389,7 +2445,7 @@ void loop()
             {
               irqSafeBank = ioData;
 #if DEBUG > 1
-              consolePrint("[SETIRQBANK] %u\r\n", irqSafeBank);
+              consolePrint_P("[SETIRQBANK] %u\r\n", irqSafeBank);
 #endif
             }
           break;
@@ -2450,11 +2506,11 @@ void loop()
             {
               telnetSocketSel = ioData;
 #if DEBUG > 0
-              consolePrint("[SELTELNETSOCKET] %u\r\n", telnetSocketSel);
+              consolePrint_P("[SELTELNETSOCKET] %u\r\n", telnetSocketSel);
 #endif
             }
             else
-              Serial.printf("[SELTELSOCKET] Invalid socked %u\r\n", ioData);
+              SERIAL_PRINTF("[SELTELSOCKET] Invalid socked %u\r\n", ioData);
           break;
 
           case 0x44:
@@ -2470,14 +2526,14 @@ void loop()
               {
                 telnet_sessions[telnetSocketSel].iac_state = 0;
 #if DEBUG > 0
-                consolePrint("[SETTELNETFLAGS] iac_state cleared\r\n");
+                consolePrint_P("[SETTELNETFLAGS] iac_state cleared\r\n");
 #endif
               }
               if (!ioByteCnt)                                                                           // first byte is the SET mask
               {
                 telnet_sessions[telnetSocketSel].telnet_flags |= ioData;
 #if DEBUG > 0
-                consolePrint("[SETTELNETFLAGS] set   0x%02X, result 0x%02X, socket %u\r\n",
+                consolePrint_P("[SETTELNETFLAGS] set   0x%02X, result 0x%02X, socket %u\r\n",
                     ioData, telnet_sessions[telnetSocketSel].telnet_flags, telnetSocketSel);
 #endif
                 ++ioByteCnt;
@@ -2489,7 +2545,7 @@ void loop()
                 if ((ioData & TFLAG_PURGETXONCONN) && !telnetClientConnected(telnetSocketSel))          // if we just reset the 'PURGETXONCONN' flag and no clients are connected,
                   telnet_sessions[telnetSocketSel].tx_tail = telnet_sessions[telnetSocketSel].tx_head;  // the TX fifo gets purged one last time
 #if DEBUG > 0
-                consolePrint("[SETTELNETFLAGS] reset 0x%02X, result 0x%02X, socket %u\r\n",
+                consolePrint_P("[SETTELNETFLAGS] reset 0x%02X, result 0x%02X, socket %u\r\n",
                     ioData, telnet_sessions[telnetSocketSel].telnet_flags, telnetSocketSel);
 #endif
                 ioOpcode = 0xFF;                                                                        // All done. Set ioOpcode = "No operation"
@@ -2497,7 +2553,7 @@ void loop()
             }
             else
             {
-              consolePrint("[SETTELNETFLAGS] Invalid socked %u\r\n", telnetSocketSel);
+              consolePrint_P("[SETTELNETFLAGS] Invalid socked %u\r\n", telnetSocketSel);
               ioOpcode = 0xFF;
             }
           break;
@@ -2526,7 +2582,7 @@ void loop()
               telnet_tx_push(1, ioData);
               if (telnet_sessions[1].telnet_flags & TFLAG_CON_BRIDGE)   // if bridge active on socket 1, data is also forwarded to:
               {
-                Serial.printf("%c",ioData);                             // - serial (always)
+                SERIAL_PRINTF("%c",ioData);                             // - serial (always)
                 if (telnet_sessions[0].telnet_flags & TFLAG_CON_BRIDGE) // - socket 0 if it also has bridge enabled
                   telnet_tx_push(0, ioData);
               }
@@ -2610,20 +2666,20 @@ void loop()
                 Z80Watchdog_prescaler = 0;
                 Z80watchdog_NOioOper = Z80watchdog_ioOper = false;
 #if DEBUG > 0
-                consolePrint("\r\n[Z80WDOG] set to %u secs ", Z80Watchdog_cnt*10);
+                consolePrint_P("\r\n[Z80WDOG] set to %u secs ", Z80Watchdog_cnt*10);
                 if (Z80Watchdog_cnt > 0)
                 {
                   if (Z80WatchDOG_time & 0x80)
-                    consolePrint("(Menu_restart-level Reset)\r\n");
+                    consolePrint_P("(Menu_restart-level Reset)\r\n");
                   else
-                    consolePrint("(Z80-level Reset)\r\n");
+                    consolePrint_P("(Z80-level Reset)\r\n");
                 }
                 else
-                  consolePrint("(Disabled)\r\n");
+                  consolePrint_P("(Disabled)\r\n");
 #endif
               }
               else
-                consolePrint("\r\n[Z80WDOG] setting error: %u, %u\r\n", Z80Watchdog_tmp, ioData);
+                consolePrint_P("\r\n[Z80WDOG] setting error: %u, %u\r\n", Z80Watchdog_tmp, ioData);
 
               ioOpcode = 0xFF;                                          // All done. Set ioOpcode = "No operation"
             }
@@ -2678,7 +2734,7 @@ void loop()
 
           default:
 //#if DEBUG > 0
-            consolePrint("\r\n[PROTO] WR DATA (OUT0), 0x%02X with invalid opcode 0x%02X\r\n", ioData, ioOpcode);
+            consolePrint_P("\r\n[PROTO] WR DATA (OUT0), 0x%02X with invalid opcode 0x%02X\r\n", ioData, ioOpcode);
 //#endif
             ioOpcode = 0xFF;
           break;
@@ -2985,7 +3041,7 @@ void loop()
                                                                 //  logical sector address created as TTTTTTTTTSSSSS
 #if DEBUG > 1
                 if (diskErr)
-                  Serial.printf("[READSECT] seekSD error %u\r\n", diskErr);
+                  SERIAL_PRINTF("[READSECT] seekSD error %u\r\n", diskErr);
 #endif
               }
             }
@@ -3000,7 +3056,7 @@ void loop()
                 if (numReadBytes < 32) diskErr = 19;            // Reached an unexpected EOF
 #if DEBUG > 1
                 if (diskErr)
-                  Serial.printf("[READSECT] readSD error %u\r\n", diskErr);
+                  SERIAL_PRINTF("[READSECT] readSD error %u\r\n", diskErr);
 #endif
               }
               if (!diskErr) ioData = bufferSD[tempByte];        // If no errors, exchange current data byte with the CPU
@@ -3137,12 +3193,12 @@ void loop()
             {
               ioData = telnet_sessions[telnetSocketSel].telnet_flags;
 #if DEBUG > 0
-              consolePrint("[GETTELNETFLAGS] %u, socket %u\r\n", telnet_sessions[telnetSocketSel].telnet_flags, telnetSocketSel);
+              consolePrint_P("[GETTELNETFLAGS] %u, socket %u\r\n", telnet_sessions[telnetSocketSel].telnet_flags, telnetSocketSel);
 #endif
             }
             else
             {
-              Serial.printf("[GETTELNETFLAGS] Invalid socked %u\r\n", telnetSocketSel);
+              SERIAL_PRINTF("[GETTELNETFLAGS] Invalid socked %u\r\n", telnetSocketSel);
               ioData = 0;
             }
           break;
@@ -3151,7 +3207,7 @@ void loop()
             // GETBANK
             ioData = currentBank;
 #if DEBUG > 1
-            consolePrint("[GETBANK] %u\r\n", currentBank);
+            consolePrint_P("[GETBANK] %u\r\n", currentBank);
 #endif
           break;
 
@@ -3217,12 +3273,12 @@ void loop()
 
               if (telnet_sessions[1].telnet_flags & TFLAG_CON_BRIDGE)   // if bridge active on socket 1, data is also forwarded to:
               {
-                Serial.printf("%c",ioData);                             // - serial (always)
+                SERIAL_PRINTF("%c",ioData);                             // - serial (always)
                 if (telnet_sessions[0].telnet_flags & TFLAG_CON_BRIDGE) // - socket 0 if it also has bridge enabled
                   telnet_tx_push(0, ioData);
               }
             }
-//            Serial.printf("%c",ioData); //@@@
+//            SERIAL_PRINTF("%c",ioData); //@@@
 #endif
           break;
 
@@ -3281,7 +3337,7 @@ void loop()
 
           default:
 //#if DEBUG > 0
-            Serial.printf("\r\n[PROTO] RD DATA (IN0) with invalid opcode 0x%02X, \r\n", ioOpcode);
+            SERIAL_PRINTF("\r\n[PROTO] RD DATA (IN0) with invalid opcode 0x%02X, \r\n", ioOpcode);
 //#endif
             ioOpcode = 0xFF;
           break;
@@ -3416,17 +3472,17 @@ void loop()
       else if (telnetSpecialCmds == CMD_Z80_RESET)
       {
         Z80_async_reset();
-        consolePrint("_Z80_res_\r\n");
+        consolePrint_P("_Z80_res_\r\n");
       }
       else if (telnetSpecialCmds == CMD_ENABLE_TICK_INT)
       {
         Z80IntSysTick = 1;
-        consolePrint("_Ien_\r\n");
+        consolePrint_P("_Ien_\r\n");
       }
       else if (telnetSpecialCmds == CMD_DISABLE_TICK_INT)
       {
         Z80IntSysTick = 0;
-        consolePrint("_Idis_\r\n");
+        consolePrint_P("_Idis_\r\n");
       }
       telnetSpecialCmds = 0;
 
@@ -3672,7 +3728,7 @@ void printBinaryByte(byte value)
 
 void printMsg1(void)
 {
-  consolePrint("\r\nPress CR to accept, ESC to exit or any other key to change\r\n");
+  consolePrint_P("\r\nPress CR to accept, ESC to exit or any other key to change\r\n");
 }
 
 // ------------------------------------------------------------------------------
@@ -3729,7 +3785,7 @@ byte WaitAndBlink(baudRecCheck baudRecSwitch)
     {
       digitalWrite(LED_IOS,LOW);
       EEPROM.update(EE_SERBAUD_ADDR, 9);              // Set the default baud rate (115200)
-      consolePrint("\r\n\nIOS: Baud recovery done - Please reboot now!\r\n");
+      consolePrint_P("\r\n\nIOS: Baud recovery done - Please reboot now!\r\n");
       while(1)
       {
         if (eth_ok)
@@ -3870,15 +3926,15 @@ void RTCCheck(RTC_St *r)
 void printDateTime(RTC_St *r)
 {
   print2digit(r->day);
-  consolePrint("/");
+  consolePrint_P("/");
   print2digit(r->month);
-  consolePrint("/");
+  consolePrint_P("/");
   print2digit(r->year);
-  consolePrint(" ");
+  consolePrint_P(" ");
   print2digit(r->hours);
-  consolePrint(":");
+  consolePrint_P(":");
   print2digit(r->minutes);
-  consolePrint(":");
+  consolePrint_P(":");
   print2digit(r->seconds);
 }
 
@@ -3887,8 +3943,8 @@ void printDateTime(RTC_St *r)
 void print2digit(byte data)
 // Print a byte [0..99] using 2 digit with leading zeros if needed
 {
-  if (data < 10) consolePrint("0");
-  consolePrint("%u", data);
+  if (data < 10) consolePrint_P("0");
+  consolePrint_P("%u", data);
 }
 
 // ------------------------------------------------------------------------------
@@ -3915,42 +3971,42 @@ void ChangeRTC(void)
 
   // Change RTC date/time from keyboard
   byte tempByte = 0;
-  consolePrint("\nIOS: RTC manual setting:\r\n");
-  consolePrint("\nPress +/- or CR to accept\r\n");
+  consolePrint_P("\nIOS: RTC manual setting:\r\n");
+  consolePrint_P("\nPress +/- or CR to accept\r\n");
   do
   {
     do
     {
-      consolePrint(" ");
+      consolePrint_P(" ");
       switch (tempByte)
       {
         case 0:
-          consolePrint("Year -> ");
+          consolePrint_P("Year -> ");
           print2digit(rtcData.year);
         break;
         
         case 1:
-          consolePrint("Month -> ");
+          consolePrint_P("Month -> ");
           print2digit(rtcData.month);
         break;
 
         case 2:
-          consolePrint("             \r Day -> ");
+          consolePrint_P("             \r Day -> ");
           print2digit(rtcData.day);
         break;
 
         case 3:
-          consolePrint("Hours -> ");
+          consolePrint_P("Hours -> ");
           print2digit(rtcData.hours);
         break;
 
         case 4:
-          consolePrint("Minutes -> ");
+          consolePrint_P("Minutes -> ");
           print2digit(rtcData.minutes);
         break;
 
         case 5:
-          consolePrint("Seconds -> ");
+          consolePrint_P("Seconds -> ");
           print2digit(rtcData.seconds);
         break;
       }
@@ -4044,7 +4100,7 @@ void ChangeRTC(void)
             else rtcData.seconds--;
           break;
         }
-      consolePrint("\r");
+      consolePrint_P("\r");
     }
     while (inCharl != 13);
     tempByte++;
@@ -4053,10 +4109,10 @@ void ChangeRTC(void)
 
   // Write new date/time into the RTC
   writeRTC(&rtcData);
-  consolePrint(" ...done      \r\n\r\n");
-  consolePrint("IOS: RTC date/time updated (");
+  consolePrint_P(" ...done      \r\n\r\n");
+  consolePrint_P("IOS: RTC date/time updated (");
   printDateTime(&rtcData);
-  consolePrint(")\r\n");
+  consolePrint_P(")\r\n");
 }
 
 // ------------------------------------------------------------------------------
@@ -4067,13 +4123,13 @@ void ChangeDefaultBANK(void)
   uint8_t prevBank = currentBank;
   char    inCharl;
 
-  consolePrint("\nIOS: Power-on default RAM Bank setting:\r\n");
-  consolePrint("\nPress +/- or CR to accept\r\n");
+  consolePrint_P("\nIOS: Power-on default RAM Bank setting:\r\n");
+  consolePrint_P("\nPress +/- or CR to accept\r\n");
   do
   {
     do
     {
-      consolePrint("Bank -> ");
+      consolePrint_P("Bank -> ");
       print2digit(currentBank);
       
       inCharl = WaitAndBlink(BLK);
@@ -4083,7 +4139,7 @@ void ChangeDefaultBANK(void)
       if (inCharl == '-' && currentBank > 0)
         --currentBank;
 
-      consolePrint("\r");
+      consolePrint_P("\r");
     }
     while ((inCharl != '+') && (inCharl != '-') && (inCharl != 13));
   }
@@ -4102,8 +4158,8 @@ void ChangeZ80Clock(void)
 {
   char    inCharl;
 
-  consolePrint("\nIOS: Z80 Clock Setting:\r\n");
-  consolePrint("\nPress +/- or CR to accept\r\n");
+  consolePrint_P("\nIOS: Z80 Clock Setting:\r\n");
+  consolePrint_P("\nPress +/- or CR to accept\r\n");
 
   uint8_t maxDivider = (F_CPU/(2*Z80_MIN_CLOCK))-1;                           // F_CPU / (2* min_freq(Hz)) -1 = divider
 
@@ -4112,7 +4168,7 @@ void ChangeZ80Clock(void)
     do
     {
       float freq = (float)F_CPU/(2000000L*(clockDivider+1));
-      consolePrint("Clock -> %d.%02d MHz\r", (int)freq, (int)((freq - (int)freq) * 100));
+      consolePrint_P("Clock -> %d.%02d MHz\r", (int)freq, (int)((freq - (int)freq) * 100));
       
       inCharl = WaitAndBlink(BLK);
 
@@ -4121,7 +4177,7 @@ void ChangeZ80Clock(void)
       if (inCharl == '+' && clockDivider > 0)
         --clockDivider;
 
-//      consolePrint("\r");
+//      consolePrint_P("\r");
     }
     while ((inCharl != '+') && (inCharl != '-') && (inCharl != 13));
   }
@@ -4167,14 +4223,14 @@ bool ChangeNetworkConfig(void)
       // ESC = esci senza salvare
       EEPROM.get(EEPROM_NETCFG_ADDR, netcfg);                                 // ricarica configurazione originale
       DrawNetworkTable(cursor, &netcfg);                                      // ridisegna tutto
-      consolePrint("\x1B[22;1HIOS: Changes discarded.\r\n");
+      consolePrint_P("\x1B[22;1HIOS: Changes discarded.\r\n");
       delay(1000);
       return(false);                                                          // esci dall’editor
     }
     if (k == KEY_SAVE)
     {
       // S (uppercase) = save and exit
-      consolePrint("\x1B[%u;1HIOS: Type 'yes' to confirm         \r\n", NETWORKMENU_ROWS+12);
+      consolePrint_P("\x1B[%u;1HIOS: Type 'yes' to confirm         \r\n", NETWORKMENU_ROWS+12);
       uint8_t keySeq = 0;
       do
       {
@@ -4182,7 +4238,7 @@ bool ChangeNetworkConfig(void)
         if ((keySeq == 0 && k2 == 'y') || (keySeq == 1 && k2 == 'e') || (keySeq == 2 && k2 == 's'))
         {
           ++keySeq;
-          consolePrint("%c", k2);
+          consolePrint_P("%c", k2);
         }
         else
           keySeq = 0xFF;
@@ -4192,12 +4248,12 @@ bool ChangeNetworkConfig(void)
       {
         netcfg.magic = NETCFG_MAGIC;
         EEPROM.put(EEPROM_NETCFG_ADDR, netcfg);
-        consolePrint("\x1B[%u;1HIOS: Network configuration updated. Restarting interface...\r\n", NETWORKMENU_ROWS+14);
+        consolePrint_P("\x1B[%u;1HIOS: Network configuration updated. Restarting interface...\r\n", NETWORKMENU_ROWS+14);
         return(true);
       }
       else
       {
-        consolePrint("\x1B[%u;1HIOS: Network configuration skipped, try again.\r\n   \033[%u;1H", NETWORKMENU_ROWS+12, 4 + cursor);
+        consolePrint_P("\x1B[%u;1HIOS: Network configuration skipped, try again.\r\n   \033[%u;1H", NETWORKMENU_ROWS+12, 4 + cursor);
       }
     }
     else if (k == KEY_ENTER)
@@ -4233,19 +4289,19 @@ bool ChangeNetworkConfig(void)
         break;
 
         case 7:
-          consolePrint("\033[%u;%uH", 4 + cursor, 26);
+          consolePrint_P("\033[%u;%uH", 4 + cursor, 26);
           netcfg.tcpTimeout = ReadNumberFromConsole(netcfg.tcpTimeout);
         break;
 
         case 8:
-          consolePrint("\033[%u;%uH", 4 + cursor, 26);
+          consolePrint_P("\033[%u;%uH", 4 + cursor, 26);
           netcfg.retries = ReadNumberFromConsole(netcfg.retries);
         break;
 
         case 9:
           char tmpstr[NETCFG_SOCK0_PWDLEN+1];
           strcpy(tmpstr, netcfg.sock0_password);
-          consolePrint("\033[%u;%uH", 4 + cursor, 26);
+          consolePrint_P("\033[%u;%uH", 4 + cursor, 26);
           if (ReadStringFromConsole(tmpstr, NETCFG_SOCK0_PWDLEN))
             strcpy(netcfg.sock0_password, tmpstr);
         break;
@@ -4253,7 +4309,7 @@ bool ChangeNetworkConfig(void)
 
       // after any edit, redraw the line and move the cursor to first column
       RedrawRow(cursor, cursor, &netcfg);
-      consolePrint("\033[%u;1H", 4 + cursor);
+      consolePrint_P("\033[%u;1H", 4 + cursor);
     }
   }
     return(false);
@@ -4348,18 +4404,18 @@ void PrintRow(uint8_t row, uint8_t cursor, const char *label, const char *value)
   uint8_t screenRow = 4 + row;
 
   // Vai alla riga corretta
-  consolePrint("\033[%u;1H", screenRow);
+  consolePrint_P("\033[%u;1H", screenRow);
 
   if (row == cursor)
   {
     // Riga selezionata: stampa, vai a capo, poi torna a colonna 1
-    consolePrint("> %-20s | %s\r\n", label, value);
-    consolePrint("\033[%u;1H", screenRow);
+    consolePrint_P("> %-20s | %s\r\n", label, value);
+    consolePrint_P("\033[%u;1H", screenRow);
   }
   else
   {
     // Riga normale
-    consolePrint("  %-20s | %s\r\n", label, value);
+    consolePrint_P("  %-20s | %s\r\n", label, value);
   }
 }
 
@@ -4369,15 +4425,15 @@ void DrawNetworkTable(uint8_t cursor, NetConfig *net)
 {
   char buf[32];
 
-  consolePrint("\033[2J\033[H+-----------------------------------------------+\r\n");
-  consolePrint("|             NETWORK CONFIGURATION             |\r\n");
-  consolePrint("+----------------------+------------------------+\r\n");
+  consolePrint_P("\033[2J\033[H+-----------------------------------------------+\r\n");
+  consolePrint_P("|             NETWORK CONFIGURATION             |\r\n");
+  consolePrint_P("+----------------------+------------------------+\r\n");
 
   for(uint8_t n = 0; n < NETWORKMENU_ROWS; ++n)
     RedrawRow(n, 0, net);
 
-  consolePrint("\r\n+-----------------------------------------------+\r\n");
-  consolePrint("↑↓       select row / modify selected field\r\n←→       select field\r\nENTER    begin/end editing row\r\nS        save all\r\nESC      discard all\r\n\033[%u;1H", 4 + cursor);
+  consolePrint_P("\r\n+-----------------------------------------------+\r\n");
+  consolePrint_P("↑↓       select row / modify selected field\r\n←→       select field\r\nENTER    begin/end editing row\r\nS        save all\r\nESC      discard all\r\n\033[%u;1H", 4 + cursor);
 }
 
 // ------------------------------------------------------------------------------
@@ -4386,7 +4442,7 @@ void RedrawRow(uint8_t rowIndex, uint8_t cursor, NetConfig *n)
 {
   char buf[32];
 
-  consolePrint("\033[%u;1H\033[K", 4 + rowIndex);
+  consolePrint_P("\033[%u;1H\033[K", 4 + rowIndex);
 
   switch (rowIndex)
   {
@@ -4537,7 +4593,7 @@ void MoveCursorToField(uint8_t rowIndex, uint8_t cell, uint8_t isMac)
     uint8_t baseCol = 26 + (cell * offset);
     uint8_t lsdCol = isMac ? (baseCol + 1) : (baseCol + 2);
 
-    consolePrint("\033[%u;%uH", screenRow, lsdCol);
+    consolePrint_P("\033[%u;%uH", screenRow, lsdCol);
 }
 
 // ------------------------------------------------------------------------------
@@ -4553,7 +4609,7 @@ uint16_t ReadNumberFromConsole(uint16_t currentValue)
 
     if (c == 0x0D)                                                            // ENTER → fine input
     {
-      consolePrint("\r\n");
+      consolePrint_P("\r\n");
 
       if (idx == 0)                                                           // Se non è stato digitato nulla → restituisci il valore corrente
         return currentValue;
@@ -4568,7 +4624,7 @@ uint16_t ReadNumberFromConsole(uint16_t currentValue)
       if (idx > 0)
       {
         idx--;
-        consolePrint("\b \b");
+        consolePrint_P("\b \b");
       }
       continue;
     }
@@ -4578,7 +4634,7 @@ uint16_t ReadNumberFromConsole(uint16_t currentValue)
       if (idx < sizeof(buf) - 1)
       {
         buf[idx++] = c;
-        consolePrint("%c", c);
+        consolePrint_P("%c", c);
       }
       continue;
     }
@@ -4598,7 +4654,7 @@ bool ReadStringFromConsole(char* str, uint8_t len)
 
     if (c == 0x0D)                                                            // ENTER → fine input
     {
-      consolePrint("\r\n");
+      consolePrint_P("\r\n");
 
       if (idx == 0)                                                           // Se non è stato digitato nulla, ritorna FALSE
         return (false);
@@ -4613,7 +4669,7 @@ bool ReadStringFromConsole(char* str, uint8_t len)
       if (idx > 0)
       {
         idx--;
-        consolePrint("\b \b");
+        consolePrint_P("\b \b");
       }
       continue;
     }
@@ -4621,7 +4677,7 @@ bool ReadStringFromConsole(char* str, uint8_t len)
     if (idx < len)
     {
       str[idx++] = c;
-      consolePrint("%c", c);
+      consolePrint_P("%c", c);
     }
     continue;
   }
@@ -4884,35 +4940,35 @@ void printErrSD(byte opType, byte errCode, const char* fileName)
 {
   if (errCode)
   {
-    consolePrint("\r\nIOS: SD error %u (",errCode);
+    consolePrint_P("\r\nIOS: SD error %u (",errCode);
     switch (errCode)
     // See PetitFS implementation for the codes
     {
-      case 1: consolePrint("DISK_ERR"); break;
-      case 2: consolePrint("NOT_READY"); break;
-      case 3: consolePrint("NO_FILE"); break;
-      case 4: consolePrint("NOT_OPENED"); break;
-      case 5: consolePrint("NOT_ENABLED"); break;
-      case 6: consolePrint("NO_FILESYSTEM"); break;
-      default: consolePrint("UNKNOWN"); 
+      case 1: consolePrint_P("DISK_ERR"); break;
+      case 2: consolePrint_P("NOT_READY"); break;
+      case 3: consolePrint_P("NO_FILE"); break;
+      case 4: consolePrint_P("NOT_OPENED"); break;
+      case 5: consolePrint_P("NOT_ENABLED"); break;
+      case 6: consolePrint_P("NO_FILESYSTEM"); break;
+      default: consolePrint_P("UNKNOWN"); 
     }
-    consolePrint(" on ");
+    consolePrint_P(" on ");
     switch (opType)
     {
-      case 0: consolePrint("MOUNT"); break;
-      case 1: consolePrint("OPEN"); break;
-      case 2: consolePrint("READ"); break;
-      case 3: consolePrint("WRITE"); break;
-      case 4: consolePrint("SEEK"); break;
-      default: consolePrint("UNKNOWN");
+      case 0: consolePrint_P("MOUNT"); break;
+      case 1: consolePrint_P("OPEN"); break;
+      case 2: consolePrint_P("READ"); break;
+      case 3: consolePrint_P("WRITE"); break;
+      case 4: consolePrint_P("SEEK"); break;
+      default: consolePrint_P("UNKNOWN");
     }
-    consolePrint(" operation");
+    consolePrint_P(" operation");
     if (fileName)
     // Not a NULL pointer, so print file name too
     {
-      consolePrint(" - File: %s", fileName);
+      consolePrint_P(" - File: %s", fileName);
     }
-    consolePrint(")\r\n");
+    consolePrint_P(")\r\n");
   }
 }
 
@@ -4923,7 +4979,7 @@ void waitKey(void)
 {
   FlushSerials();                                                             // flush serial (always) and telnet (if bridge is enabled)
 
-  consolePrint("IOS: Check SD and press a key to repeat\r\n\r\n");
+  consolePrint_P("IOS: Check SD and press a key to repeat\r\n\r\n");
   while(Serial.available() < 1 &&
       ((telnet_sessions[0].rx_head == telnet_sessions[0].rx_tail) || !(telnet_sessions[0].telnet_flags & TFLAG_CON_BRIDGE)))
   {
@@ -4940,14 +4996,14 @@ void printOsName(byte currentDiskSet)
 // Print the current Disk Set number and the OS name, if it is defined.
 // The OS name is inside the file defined in DS_OSNAME
 {
-  consolePrint("Disk Set %u", currentDiskSet);
+  consolePrint_P("Disk Set %u", currentDiskSet);
   OsName[2] = currentDiskSet + 48;    // Set the Disk Set
   openSD(OsName);                     // Open file with the OS name
   readSD(bufferSD, &numReadBytes);    // Read the OS name
   if (numReadBytes > 0)
   // Print the OS name
   {
-    consolePrint(" (%s)", (const char *)bufferSD);
+    consolePrint_P(" (%s)", (const char *)bufferSD);
   }
 }
 
