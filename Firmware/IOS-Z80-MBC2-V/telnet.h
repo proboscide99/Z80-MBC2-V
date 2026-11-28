@@ -6,7 +6,13 @@
 // ---------------------------------------------------------
 //  DEFINES
 // ---------------------------------------------------------
-#define MAX_TELNET_SESSIONS  2            // Max simultaneous telnet sessions (sockets). PLEASE CHECK 'BUFFER SIZE DEFS AND MASKS' section
+#define MAX_TELNET_SESSIONS  2            // Max simultaneous Telnet sessions (socket indices 0..N-1). Maximum is 4.
+                                          // W5500 RX and TX RAM are each limited to 16KB total. Current layout:
+                                          //   Telnet sockets 0..1: 4KB each; FTP sockets 4..5: 2KB each (12KB used).
+                                          // If increasing this to 4, do not only change this define: in telnet.cpp
+                                          // allocate 2KB per Telnet socket (BUF_SIZE_4K must become 2KB too), and
+                                          // change BOTH masks below to 0x07FF.
+                                          // Then Telnet uses 8KB and FTP 4KB per direction (12KB total).
 
 #define TELNET_SPECIAL_CMDS   "\r\nCommands available with Z80 in RUN state\r\n" \
                                 "(\"E\" and \"R\" always enabled):\r\n\r\n" \
@@ -27,6 +33,16 @@
 #define CMD_Z80_RESET           2
 #define CMD_ENABLE_TICK_INT     3
 #define CMD_DISABLE_TICK_INT    4
+
+// ------------------------------------------------------------
+//  BUFFER SIZE DEFS AND MASKS if no other sockets are in use:
+//  2 SOCKET: MAX 8KB
+//  4 SOCKET: MAX 4KB;
+//  8 SOCKET: MAX 2KB.
+// ------------------------------------------------------------
+#define S_TXBUF_MASK       0x0FFF                         // 4KB mask
+#define S_RXBUF_MASK       0x0FFF                         // 4KB mask
+#define BUF_SIZE_4K        W5500_BUFFER_SIZE_4K
 
 // ---------------------------------------------------------
 //  BITS IN 'telnet_flags'

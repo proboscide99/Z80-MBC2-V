@@ -1,6 +1,6 @@
 /* ------------------------------------------------------------------------------
 
-S220718-R211126 - HW ref: A060126
+S220718-R281126 - HW ref: A060126
 
 Based on original Z80-MBC2 project version S220718-R290823 IOS
 
@@ -35,24 +35,25 @@ Notes:
 
 Credits:
 
-SD library from: https://github.com/greiman/PetitFS (based on 
-PetitFS: http://elm-chan.org/fsw/ff/00index_p.html)
+SD library from: https://elm-chan.org/fsw/ff/
 
-PetitFS licence:
 /-----------------------------------------------------------------------------/
-/  Petit FatFs - FAT file system module  R0.03                  (C)ChaN, 2014
+/  FatFs - Generic FAT Filesystem Module  R0.16                               /
 /-----------------------------------------------------------------------------/
-/ Petit FatFs module is a generic FAT file system module for small embedded
-/ systems. This is a free software that opened for education, research and
-/ commercial developments under license policy of following trems.
 /
-/  Copyright (C) 2014, ChaN, all right reserved.
+/ Copyright (C) 2025, ChaN, all right reserved.
 /
-/ * The Petit FatFs module is a free software and there is NO WARRANTY.
-/ * No restriction on use. You can use, modify and redistribute it for
-/   personal, non-profit or commercial products UNDER YOUR RESPONSIBILITY.
-/ * Redistributions of source code must retain the above copyright notice.
+/ FatFs module is an open source software. Redistribution and use of FatFs in
+/ source and binary forms, with or without modification, are permitted provided
+/ that the following condition is met:
 /
+/ 1. Redistributions of source code must retain the above copyright notice,
+/    this condition and the following disclaimer.
+/
+/ This software is provided by the copyright holder and contributors "AS IS"
+/ and any warranties related to this software are DISCLAIMED.
+/ The copyright owner or contributors be NOT LIABLE for any damages caused
+/ by use of this software.
 /-----------------------------------------------------------------------------/
 
 Credits:
@@ -249,13 +250,19 @@ S071225-R020826   Bugfix: F-RAM now initialized before OLED (to properly display
 S071225-R130826   Minor changes to the Network Configuration menu'
 
 S071225-R280926   The 'w5500_socket_listen()' routine now drops any byte that could be in the circular RX buffer when previous connection is closed by the client
-                  44810, 13554
+                  flash 44810, ram 13554 (1024 bytes DSERIAL_RX_BUFFER_SIZE)
 
 S071225-R181126   Telnet specific functions moved to a separate source code to simplify implementation of other protocols
-                  44814, 13554
+                  flash 44814, ram 13554 (1024 bytes DSERIAL_RX_BUFFER_SIZE)
 
 S071225-R211126   Serial prints and consolePrint strings moved to flash to reduce ram usage
-                  44622, 9648
+                  flash 44622, ram 9648 (1024 bytes DSERIAL_RX_BUFFER_SIZE)
+
+S071225-R211126   Changed petitFS to FatFS for future FTP r/w access to sd-card. Experimental sd-card SPI @10MHz. 512 bytes sd-card buffer
+                  flash 53388, ram 10842 (1024 bytes DSERIAL_RX_BUFFER_SIZE)
+
+S071225-R281126   Working FTP server, active only when Z80 is IDLE (while system is in the main IOS menu) for remote sd-card disk_images and loaders management
+                  flash 65186, ram 12716 (2048 bytes DSERIAL_RX_BUFFER_SIZE)
 
 
 Tempi pre-modifiche BUSACK controllo pin @8MHz:
@@ -278,7 +285,7 @@ Tempi @10MHz
 CP/M 3.0 --> prompt   5,1 sec
 FUZIX    --> login    56 sec
 FUZIX    --> shutdown 36 sec
-FUZIX banner "Z80_MNC2-V" 5,5 sec al prompt; secondo giro ~3 sec
+FUZIX banner "Z80_MBC2-V" 5,5 sec al prompt; secondo giro ~3 sec
 CICLO for n = 0 to 10000: next = 36,5 sec
 
 
@@ -286,7 +293,7 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 
 #define   HW_REV        "A060126"
 #define   IO_SUBS_BEGIN "S071225"
-#define   IO_SUBS_END   "R211126"
+#define   IO_SUBS_END   "R281126"
 
 // ------------------------------------------------------------------------------
 //
@@ -301,10 +308,11 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 
 #define   Z80_MIN_CLOCK           1000000UL         // Minimum Z80 clock frequency (Hz)
 
-#define   NO_INT_ON_ANY_OPCODE    0                 // 1 = INT is not asserted if any opcode active; 0 = not asserted during SETBANK only
-#define   POLL_WAIT_BEFORE_INT    0                 // 1 = INT is not asserted if a WAIT state (I/O) is occurring; 0 = INT asserted regardless of WAIT
+#define   NO_INT_ON_ANY_OPCODE    1                 // 1 = INT is not asserted if any opcode active; 0 = not asserted during SETBANK only
+#define   POLL_WAIT_BEFORE_INT    1                 // 1 = INT is not asserted if a WAIT state (I/O) is occurring; 0 = INT asserted regardless of WAIT
 
 #define   SOCKET0PWD_DEF          "s0password"      // default socket0 password for bridging activation and special commands
+#define   FTPPWD_DEF              "ftppassword"     // default FTP password
 
 // ------------------------------------------------------------------------------
 //
@@ -496,9 +504,10 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 #include "misc.h"
 #include "Wire.h"                         // Needed for I2C bus
 #include <EEPROM.h>                       // Needed for internal EEPROM R/W
-#include "PetitFS.h"                      // Light handler for FAT16 and FAT32 filesystems on SD
+#include "ff.h"
 // ethernet
 #include "telnet.h"
+#include "ftp.h"
 #include "w5500.h"
 // display
 #include "sh1106.h"
@@ -572,6 +581,8 @@ const byte * const flahBootTable[1] PROGMEM = {boot_A_}; // Payload pointers tab
 
 #define consolePrint_P(fmt, ...) _consolePrint_P(PSTR(fmt), ##__VA_ARGS__)
 
+#define SD_SECTOR_SIZE 512
+
 // ------------------------------------------------------------------------------
 //  STRUCTURES
 // ------------------------------------------------------------------------------
@@ -581,7 +592,7 @@ struct RTC_St {
     byte  OscStopFlag;                    // Set to > 0 if oscillator stopped (unreliable time/date)
     byte  seconds, minutes, hours;
     byte  day, month, year;
-    byte tempC;                           // Temperature (Celsius) encoded in two’s complement integer format
+    int8_t tempC;                         // Temperature (Celsius) encoded in two’s complement integer format
 };
 
 struct Z80_WDOG_St {                      // check available size (EE_Z80WATCHDOG_ADDR / FRAM_Z80WATCHDOG_ADDR)
@@ -655,13 +666,15 @@ uint8_t       fRam_buf[F_RAM_BUFSIZE];
 
 // SD disk and CP/M support variables
 FATFS         filesysSD;                  // Filesystem object (PetitFS library)
-byte          bufferSD[32];               // I/O buffer for SD disk operations (store a "segment" of a SD sector).
-                                          //  Each SD sector (512 bytes) is divided into 16 segments (32 bytes each)
+FIL           fileSD;                     // Oggetto file corrente aperto (FatFs)
+bool          fileOpened = false;         // Flag per chiudere il file precedente prima di aprirne uno nuovo
+
+byte          bufferSD[SD_SECTOR_SIZE];   // I/O buffer for SD disk operations (store a SD sector).
 const char *  fileNameSD;                 // Pointer to the string with the currently used file name
 byte          autobootFlag;               // Set to 1 if "autoboot.bin" must be executed at boot, 0 otherwise
 byte          autoexecFlag;               // Set to 1 if AUTOEXEC must be executed at CP/M cold boot, 0 otherwise
 byte          errCodeSD;                  // Temporary variable to store error codes from the PetitFS
-byte          numReadBytes;               // Number of read bytes after a readSD() call
+uint16_t      numReadBytes;               // Number of read bytes after a readSD() call
 
 // Disk emulation on SD
 char          diskName[11]    = Z80DISK;  // String used for virtual disk file name
@@ -670,7 +683,7 @@ word          trackSel;                   // Store the current track number [0..
 byte          sectSel;                    // Store the current sector number [0..31]
 byte          diskErr         = 19;       // SELDISK, SELSECT, SELTRACK, WRITESECT, READSECT or SDMOUNT resulting 
                                           //  error code
-byte          numWriBytes;                // Number of written bytes after a writeSD() call
+uint16_t      numWriBytes;                // Number of written bytes after a writeSD() call
 byte          diskSet;                    // Current "Disk Set"
 
 // Ethernet
@@ -728,11 +741,11 @@ void FormatNumber(char *, uint16_t);
 void FormatIPv4(char *, uint8_t);
 void PrintRow(uint8_t, uint8_t, const char *, const char *);
 void RedrawRow(uint8_t, uint8_t, NetConfig *);
-void DrawNetworkTable(uint8_t, NetConfig);
+void DrawNetworkTable(uint8_t, NetConfig *);
 void EditFieldInline(uint8_t *, uint8_t count, uint8_t);
 void EditMacInline(uint8_t *, uint8_t);
 void MoveCursorToField(uint8_t, uint8_t, uint8_t);
-uint16_t ReadNumberFromConsole(void);
+uint16_t ReadNumberFromConsole(uint16_t);
 bool ReadStringFromConsole(char*, uint8_t);
 void pulseClock(byte);
 void loadByteToRAM(byte);
@@ -740,8 +753,9 @@ void loadHL(word);
 void singlePulsesResetZ80(void);
 byte mountSD(FATFS*);
 byte openSD(const char*);
-byte readSD(void*, byte*);
-byte writeSD(void*, byte*);
+byte closeSD(void);
+byte readSD(void*, uint16_t);
+byte writeSD(void*, uint16_t);
 byte seekSD(word);
 void printErrSD(byte, byte, const char*);
 void waitKey(void);
@@ -909,7 +923,7 @@ void setup()
   if (eth_ok)
   {
     LoadNetworkConfig();
-    w5500_init();
+    w5500_init();                                                             // FTP_init() will not be invoked here because 'inTheMenu' is 0
   }
 
   // Check if RTC is present and initialize it as needed
@@ -960,15 +974,31 @@ void sysMenu(uint8_t bootm)
   Z80WatchDOG_time  = 0;
 
   inTheMenu = 1;                                                              // indicates that the menu is running
+  closeSD();
 
   digitalWrite(RESET_, LOW);                                                  // Activate the Z80 RESET_ signal
   digitalWrite(INT_, HIGH);
 
-  // disconnect TIMER2 from Z80 CLK for warm reset
-  #if defined(__AVR_ATmega32__)
-    // Atmega32 MCU
-    TCCR2 &= ~((1 << COM21) | (1 << COM20));                                  // Disconnect OC2A (gpio mode on CLK)
-  #elif defined(__AVR_ATmega1284__) || defined(__AVR_ATmega1284P__)
+  if (eth_ok)
+  {
+    FTP_init();                                                               // Start FTP only after the Z80 has been held in reset
+
+#if DEBUG > 0
+    Serial.println(F("[W5500] Socket buffer sizes (KB):"));
+    Serial.println(F("Socket | RX | TX"));
+    for (uint8_t i = 0; i < 8; i++)
+    {
+      Serial.print(i);
+      Serial.print(F("      | "));
+      Serial.print(wizRead(Sn_RXBUF_SIZE, S_REG(i)));
+      Serial.print(F("  | "));
+      Serial.println(wizRead(Sn_TXBUF_SIZE, S_REG(i)));
+    }
+    Serial.println("");
+#endif
+  }
+
+  #if defined(__AVR_ATmega1284__) || defined(__AVR_ATmega1284P__)
     // Atmega1284 MCU
     TCCR2A &= ~((1 << COM2A1) | (1 << COM2A0));                               // Disconnect OC2A (gpio mode on CLK)
   #else
@@ -1034,7 +1064,7 @@ void sysMenu(uint8_t bootm)
       {
         consolePrint_P("IOS: Found RTC DS3231 Module (");
         printDateTime(&rtcData);
-        consolePrint_P(" T=%dC)\r\n", (int8_t)rtcData.tempC);
+        consolePrint_P(" T=%dC)\r\n", rtcData.tempC);
 
         if (rtcData.OscStopFlag)
           consolePrint_P("IOS: RTC CLOCK POWER FAILED: DATA IS UNRELIABLE!\r\n");
@@ -1245,6 +1275,8 @@ void sysMenu(uint8_t bootm)
   // Z80 PROGRAM LOAD
   // ----------------------------------------
 
+  if (eth_ok) FTP_stop();                                                     // stop SD network access before loading/running the Z80
+
   digitalWrite(WAIT_RES, HIGH);
 
   // Get the starting address of the program to load and boot, and its size if stored in the flash
@@ -1396,16 +1428,16 @@ void sysMenu(uint8_t bootm)
     // If an error occurs repeat until error disappears (or the user forces a reset)
     {
       do
-      // Read a "segment" of a SD sector and load it into RAM
+      // Read a full SD sector (512 bytes) and load it into RAM
       {
-        errCodeSD = readSD(bufferSD, &numReadBytes);                          // Read current "segment" (32 bytes) of the current SD serctor
-        for (iCount = 0; iCount < numReadBytes; iCount++)
-        // Load the read "segment" into RAM
+        errCodeSD = readSD(bufferSD, SD_SECTOR_SIZE);                         // Read current sector (512 bytes) from SD
+        for (uint16_t cnt = 0; cnt < numReadBytes; cnt++)
+        // Load the read sector into RAM
         {
-          loadByteToRAM(bufferSD[iCount]);                                    // Write current data byte into RAM
+          loadByteToRAM(bufferSD[cnt]);                                       // Write current data byte into RAM
         }
       }
-      while ((numReadBytes == 32) && (!errCodeSD));                           // If numReadBytes < 32 -> EOF reached
+      while ((numReadBytes == SD_SECTOR_SIZE) && (!errCodeSD));               // If numReadBytes < 512 -> EOF reached
       if (errCodeSD)
       {
         printErrSD(2, errCodeSD, fileNameSD);
@@ -1414,6 +1446,7 @@ void sysMenu(uint8_t bootm)
       }
     }
     while (errCodeSD);
+    closeSD();
   }
   else
   // Load from flash
@@ -1490,17 +1523,20 @@ void sysMenu(uint8_t bootm)
 }
 
 
-// ------------------------------------------------------------
+// -----------------------------------------------------------------------
 //  W5500 INIT
-//  Inizializza il chip e i servizi TELNET (ed eventuali altri)
-// ------------------------------------------------------------
+//  Reinitializes the W5500 and its services for the current system state.
+// -----------------------------------------------------------------------
 void w5500_init(void)
 {
   if (!eth_ok)
     return;
 
+  // A W5500 reset destroys all socket state and buffer allocations. Close FTP
+  // handles first, then restart FTP only when the Z80 is stopped in the menu.
+  FTP_stop();
+
   telnet_struct_init();
-//  ftp_struct_init();
 
   for (uint8_t i = 0; i < MAX_TELNET_SESSIONS; i++)
     telnet_disconnect(&telnet_sessions[i]);
@@ -1510,9 +1546,16 @@ void w5500_init(void)
   if (!eth_ok)
     return;
 
-  telnet_regs_init();
+  // Reclaim W5500 RAM buffers for sockets not used by telnet
+  for (uint8_t sn = MAX_TELNET_SESSIONS; sn < 8; sn++) {
+    wizWrite(Sn_RXBUF_SIZE, S_REG(sn), 0);
+    wizWrite(Sn_TXBUF_SIZE, S_REG(sn), 0);
+  }
 
-/* mettere qui apertura porta FTP o altro da inizializzare */
+  telnet_regs_init();                                                         // set W5500 registers for telnet sockets
+
+  if (inTheMenu == 1)
+    FTP_init();                                                               // FTP may access the SD only while the Z80 is stopped
 }
 
 
@@ -2102,40 +2145,34 @@ void loop()
               }
             }
             
-  
             if (!diskErr)
             // No previous error (e.g. selecting disk, track or sector)
             {
-              byte tempByte = ioByteCnt % 32;     // [0..31]
-              bufferSD[tempByte] = ioData;        // Store current exchanged data byte in the buffer array
-              if (tempByte == 31)
-              // Buffer full. Write all the buffer content (32 bytes) into the "disk file"
+              bufferSD[ioByteCnt] = ioData;                   // Store current exchanged data byte in the buffer array
+              if (ioByteCnt >= (SD_SECTOR_SIZE - 1))
+              // Buffer full (512 bytes). Write the entire sector into the "disk file" and finalize
               {
-                diskErr = writeSD(bufferSD, &numWriBytes);
-                if (numWriBytes < 32) diskErr = 19; // Reached an unexpected EOF
+                diskErr = writeSD(bufferSD, SD_SECTOR_SIZE);
+                if (!diskErr && (numWriBytes < SD_SECTOR_SIZE)) diskErr = 19; // Reached an unexpected EOF
 #if DEBUG > 1
                 if (diskErr)
                   SERIAL_PRINTF("[WRITESECT] writeSD error %u\r\n", diskErr);
 #endif
-                if (ioByteCnt >= 511)
-                // Finalize write operation and check result (if no previous error occurred)
-                {
 #if DEBUG > 2
-                  Serial.println(F("[WRITESEC] end"));
+                Serial.println(F("[WRITESEC] end"));
 #endif
-                  if (!diskErr)
-                  {
-                    diskErr = writeSD(NULL, &numWriBytes);
+                if (!diskErr)
+                {
+                  diskErr = writeSD(NULL, 0);
 #if DEBUG > 1
-                    if (diskErr)
-                      SERIAL_PRINTF("[WRITESECT] finalize writeSD %u\r\n", diskErr);
+                  if (diskErr)
+                    SERIAL_PRINTF("[WRITESECT] finalize writeSD %u\r\n", diskErr);
 #endif
-                  }
-                  ioOpcode = 0xFF;                // All done. Set ioOpcode = "No operation"
                 }
+                ioOpcode = 0xFF;                              // All done. Set ioOpcode = "No operation"
               }
             }
-            ioByteCnt++;                          // Increment the counter of the exchanged data bytes
+            ioByteCnt++;                                      // Increment the counter of the exchanged data bytes
           break;
   
           case  0x0D:
@@ -2937,7 +2974,11 @@ void loop()
 
             if (rtcData.foundRTC)
             {
-              if (ioByteCnt == 0) readRTC(&rtcData);                    // Read from RTC
+              if (ioByteCnt == 0)
+              {
+                rtcData.tempC = -128;                 // force temperature read
+                readRTC(&rtcData);                    // Read from RTC
+              }
               if (ioByteCnt < 7)
               // Send date/time (binary values) to Z80 bus
               {
@@ -2949,7 +2990,7 @@ void loop()
                   case 3: ioData = rtcData.day; break;
                   case 4: ioData = rtcData.month; break;
                   case 5: ioData = rtcData.year; break;
-                  case 6: ioData = rtcData.tempC; break;
+                  case 6: ioData = (byte)rtcData.tempC; break;
                 }
                 ioByteCnt++;
                 if (ioByteCnt >= 7)
@@ -3044,24 +3085,19 @@ void loop()
                   SERIAL_PRINTF("[READSECT] seekSD error %u\r\n", diskErr);
 #endif
               }
-            }
-            if (!diskErr)
-            // No previous error (e.g. selecting disk, track or sector)
-            {
-              byte tempByte = ioByteCnt % 32;                   // [0..31]
-              if (!tempByte)
-              // Read 32 bytes of the current sector on SD in the buffer (every 32 calls, starting with the first)
+              if (!diskErr)
+              // Read the entire 512-byte sector on SD into the buffer in a single operation
               {
-                diskErr = readSD(bufferSD, &numReadBytes); 
-                if (numReadBytes < 32) diskErr = 19;            // Reached an unexpected EOF
+                diskErr = readSD(bufferSD, SD_SECTOR_SIZE);
+                if (!diskErr && (numReadBytes < SD_SECTOR_SIZE)) diskErr = 19; // Reached an unexpected EOF
 #if DEBUG > 1
                 if (diskErr)
                   SERIAL_PRINTF("[READSECT] readSD error %u\r\n", diskErr);
 #endif
               }
-              if (!diskErr) ioData = bufferSD[tempByte];        // If no errors, exchange current data byte with the CPU
             }
-            if (ioByteCnt >= 511) 
+            if (!diskErr) ioData = bufferSD[ioByteCnt];         // If no errors, exchange current data byte with the CPU
+            if (ioByteCnt >= (SD_SECTOR_SIZE - 1)) 
             {
 #if DEBUG > 2
               Serial.println(F("[READSEC] end"));
@@ -3087,6 +3123,7 @@ void loop()
             // NOTE 3: Only for this disk Opcode, the resulting error is read as a data byte without using the 
             //         ERRDISK Opcode
 
+            closeSD();
             ioData = mountSD(&filesysSD);
           break;
 
@@ -3704,13 +3741,17 @@ void LoadNetworkConfig(void)
     netcfg.tcpTimeout = 2000;
     netcfg.retries = 8;
     strcpy(netcfg.sock0_password, SOCKET0PWD_DEF);
+    strcpy(netcfg.ftp_password, FTPPWD_DEF);
     netcfg.magic = NETCFG_MAGIC;
 
     EEPROM.put(EEPROM_NETCFG_ADDR, netcfg);
   }
 
-  if (strlen(netcfg.sock0_password) > NETCFG_SOCK0_PWDLEN)                                            // if missing for any reason,
-    netcfg.sock0_password[NETCFG_SOCK0_PWDLEN] = '\0';                                                // adds the trailing NULL (array size is NETCFG_SOCK0_PWDLEN+1)
+  if (strlen(netcfg.sock0_password) > NETCFG_PWDLEN)                                                  // if missing for any reason,
+    netcfg.sock0_password[NETCFG_PWDLEN] = '\0';                                                      // adds the trailing NULL (array size is NETCFG_PWDLEN+1)
+
+  if (strlen(netcfg.ftp_password) > NETCFG_PWDLEN)
+    netcfg.ftp_password[NETCFG_PWDLEN] = '\0';
 }
 
 
@@ -3754,6 +3795,8 @@ byte WaitAndBlink(baudRecCheck baudRecSwitch)
     if (eth_ok)
     {
       telnet_handler();                               // l'handler telnet deve girare a prescindere dallo stato del bridging seriale
+      if (inTheMenu == 1)
+        FTP_handler();
     }
 
     if ((millis() - timeStamp2) < 3000)
@@ -3777,7 +3820,7 @@ byte WaitAndBlink(baudRecCheck baudRecSwitch)
           sh1106_contrast(0);
       }
     }
-    if (((millis() - timeStamp2) > 3000) && (UserKeyLongPressed) && (baudRecSwitch = CHECK) && (EEPROM.read(EE_SERBAUD_ADDR) != 9))
+    if (((millis() - timeStamp2) > 3000) && (UserKeyLongPressed) && (baudRecSwitch == CHECK) && (EEPROM.read(EE_SERBAUD_ADDR) != 9))
     // Do the Baud Recovery procedure.
     // The User key was pressed for at least 3s and the serial port speed is different from default value (115200),
     // so set the default baud rate (115200) for the serial port and wait for a reboot while both IOS and USER leds 
@@ -3791,6 +3834,8 @@ byte WaitAndBlink(baudRecCheck baudRecSwitch)
         if (eth_ok)
         {
           telnet_handler();
+          if (inTheMenu == 1)
+            FTP_handler();
         }
 
         if ((millis() - timeStamp1) > 100)
@@ -3846,8 +3891,30 @@ byte bcdToDec(byte val)
 
 // ------------------------------------------------------------------------------
 
+DWORD get_fattime(void)
+// Return the current DS3231 date/time in the packed format expected by FatFs.
+// If the RTC is absent, use the fallback date configured in ffconf.h.
+{
+  if (!rtcData.foundRTC)
+    return ((DWORD)(FF_NORTC_YEAR - 1980) << 25) |
+           ((DWORD)FF_NORTC_MON << 21) |
+           ((DWORD)FF_NORTC_MDAY << 16);
+
+  readRTC(&rtcData);
+
+  return ((DWORD)(rtcData.year + 20) << 25) |
+         ((DWORD)rtcData.month << 21) |
+         ((DWORD)rtcData.day << 16) |
+         ((DWORD)rtcData.hours << 11) |
+         ((DWORD)rtcData.minutes << 5) |
+         ((DWORD)rtcData.seconds >> 1);
+}
+
+// ------------------------------------------------------------------------------
+
 void readRTC(RTC_St *r)
 // Read current date/time binary values and the temprerature (2 complement) from the DS3231 RTC
+// If 'tempC' is -128, also reads the temperature
 {
   byte    i;
   Wire.beginTransmission(DS3231_RTC);
@@ -3862,8 +3929,11 @@ void readRTC(RTC_St *r)
   r->day = bcdToDec(Wire.read());
   r->month = bcdToDec(Wire.read());
   r->year = bcdToDec(Wire.read());
-  for (i = 0; i < 10; i++) Wire.read();           // Jump over 10 registers
-  r->tempC = Wire.read();
+  if (r->tempC == -128)
+  {
+    for (i = 0; i < 10; i++) Wire.read();         // Jump over 10 registers
+    r->tempC = Wire.read();
+  }
 }
 
 // ------------------------------------------------------------------------------
@@ -3896,9 +3966,11 @@ void writeRTC(RTC_St *r)
 void RTCCheck(RTC_St *r)
 // Check if the DS3231 RTC is present and set the date/time at compile date/time if 
 // the RTC "Oscillator Stop Flag" is set (= date/time failure).
+// Sets temperature at -128 C (real temperature will be read from chip)
 // Return value: 0 if RTC not present, 1 if found.
 {
   r->foundRTC = 0;
+  r->tempC = -128;
 
   Wire.beginTransmission(DS3231_RTC);
   if (Wire.endTransmission() != 0)
@@ -4190,7 +4262,7 @@ void ChangeZ80Clock(void)
 // ============================================================
 // EDIT NETWORK CONFIGURATION
 // ============================================================
-#define NETWORKMENU_ROWS  10
+#define NETWORKMENU_ROWS  11
 bool ChangeNetworkConfig(void)
 {
   EEPROM.get(EEPROM_NETCFG_ADDR, netcfg);
@@ -4248,7 +4320,7 @@ bool ChangeNetworkConfig(void)
       {
         netcfg.magic = NETCFG_MAGIC;
         EEPROM.put(EEPROM_NETCFG_ADDR, netcfg);
-        consolePrint_P("\x1B[%u;1HIOS: Network configuration updated. Restarting interface...\r\n", NETWORKMENU_ROWS+14);
+        consolePrint_P("\x1B[%u;1HIOS: Network configuration updated. Restarting interface...\r\n", NETWORKMENU_ROWS+13);
         return(true);
       }
       else
@@ -4299,11 +4371,23 @@ bool ChangeNetworkConfig(void)
         break;
 
         case 9:
-          char tmpstr[NETCFG_SOCK0_PWDLEN+1];
+        {
+          char tmpstr[NETCFG_PWDLEN+1];
           strcpy(tmpstr, netcfg.sock0_password);
           consolePrint_P("\033[%u;%uH", 4 + cursor, 26);
-          if (ReadStringFromConsole(tmpstr, NETCFG_SOCK0_PWDLEN))
+          if (ReadStringFromConsole(tmpstr, NETCFG_PWDLEN))
             strcpy(netcfg.sock0_password, tmpstr);
+        }
+        break;
+
+        case 10:
+        {
+          char tmpstr[NETCFG_PWDLEN+1];
+          strcpy(tmpstr, netcfg.ftp_password);
+          consolePrint_P("\033[%u;%uH", 4 + cursor, 26);
+          if (ReadStringFromConsole(tmpstr, NETCFG_PWDLEN))
+            strcpy(netcfg.ftp_password, tmpstr);
+        }
         break;
       }
 
@@ -4455,7 +4539,8 @@ void RedrawRow(uint8_t rowIndex, uint8_t cursor, NetConfig *n)
     case 6: FormatIPv4(buf, n->dns2); PrintRow(6, cursor, "DNS2", buf); break;
     case 7: FormatNumber(buf, n->tcpTimeout); PrintRow(7, cursor, "TCP Timeout (0.1ms)", buf); break;
     case 8: FormatNumber(buf, n->retries); PrintRow(8, cursor, "Retries", buf); break;
-    case 9: PrintRow(9, cursor, "Socket0 Pwd", netcfg.sock0_password); break;
+    case 9: PrintRow(9, cursor, "Socket0 Password", netcfg.sock0_password); break;
+    case 10: PrintRow(10, cursor, "FTP Password", netcfg.ftp_password); break;
   }
 }
 
@@ -4798,160 +4883,115 @@ void singlePulsesResetZ80(void)
 
 // ------------------------------------------------------------------------------
 
-
 byte mountSD(FATFS* fatFs)
-// Mount a volume on SD: 
-// *  "fatFs" is a pointer to a FATFS object (PetitFS library)
-// The returned value is the resulting status (0 = ok, otherwise see printErrSD())
 {
-  return pf_mount(fatFs);
+  return (byte)f_mount(fatFs, "", 1);
 }
 
 // ------------------------------------------------------------------------------
 
 byte openSD(const char* fileName)
-// Open an existing file on SD:
-// *  "fileName" is the pointer to the string holding the file name (8.3 format)
-// The returned value is the resulting status (0 = ok, otherwise see printErrSD())
 {
-  return pf_open(fileName);
+  FRESULT res;
+
+  if (fileOpened)
+  {
+    res = f_close(&fileSD);
+    fileOpened = false;
+
+    if (res != FR_OK)
+      return(byte)res;
+  }
+
+  res = f_open(&fileSD, fileName, FA_READ | FA_WRITE);
+  if (res == FR_OK)
+    fileOpened = true;
+  else
+    fileOpened = false;
+  return (byte)res;
 }
 
 // ------------------------------------------------------------------------------
 
-byte readSD(void* buffSD, byte* numReadBytes)
-// Read one "segment" (32 bytes) starting from the current sector (512 bytes) of the opened file on SD:
-// *  "BuffSD" is the pointer to the segment buffer;
-// *  "numReadBytes" is the pointer to the variables that store the number of read bytes;
-//     if < 32 (including = 0) an EOF was reached).
-// The returned value is the resulting status (0 = ok, otherwise see printErrSD())
-//
-// NOTE1: Each SD sector (512 bytes) is divided into 16 segments (32 bytes each); to read a sector you need to
-//        to call readSD() 16 times consecutively
-//
-// NOTE2: Past current sector boundary, the next sector will be pointed. So to read a whole file it is sufficient 
-//        call readSD() consecutively until EOF is reached
+byte closeSD()
 {
-  UINT  numBytes;
-  byte  errcode;
-  errcode = pf_read(buffSD, 32, &numBytes);
-  *numReadBytes = (byte) numBytes;
-  return errcode;
+  FRESULT res = FR_OK;
+  if (fileOpened)
+  {
+    res = f_close(&fileSD);
+    fileOpened = false;
+  }
+  return (byte)res;
 }
 
 // ------------------------------------------------------------------------------
 
-byte writeSD(void* buffSD, byte* numWrittenBytes)
-// Write one "segment" (32 bytes) starting from the current sector (512 bytes) of the opened file on SD:
-// *  "BuffSD" is the pointer to the segment buffer;
-// *  "numWrittenBytes" is the pointer to the variables that store the number of written bytes;
-//     if < 32 (including = 0) an EOF was reached.
-// The returned value is the resulting status (0 = ok, otherwise see printErrSD())
-//
-// NOTE1: Each SD sector (512 bytes) is divided into 16 segments (32 bytes each); to write a sector you need to
-//        to call writeSD() 16 times consecutively
-//
-// NOTE2: Past current sector boundary, the next sector will be pointed. So to write a whole file it is sufficient 
-//        call writeSD() consecutively until EOF is reached
-//
-// NOTE3: To finalize the current write operation a writeSD(NULL, &numWrittenBytes) must be called as last action
+byte readSD(void* buffSD, uint16_t lenToRead)
 {
-  UINT  numBytes;
-  byte  errcode;
+  return (byte)f_read(&fileSD, buffSD, lenToRead, (UINT*)&numReadBytes);
+}
+
+// ------------------------------------------------------------------------------
+
+byte writeSD(void* buffSD, uint16_t lenToWrite)
+{
+  FRESULT res;
   if (buffSD != NULL)
   {
-    errcode = pf_write(buffSD, 32, &numBytes);
+    res = f_write(&fileSD, buffSD, lenToWrite, (UINT*)&numWriBytes);
   }
   else
   {
-    errcode = pf_write(0, 0, &numBytes);
+    res = f_sync(&fileSD);
+    numWriBytes = 0;
   }
-  *numWrittenBytes = (byte) numBytes;
-  return errcode;
+  return (byte)res;
 }
 
 // ------------------------------------------------------------------------------
 
 byte seekSD(word sectNum)
-// Set the pointer of the current sector for the current opened file on SD:
-// *  "sectNum" is the sector number to set. First sector is 0.
-// The returned value is the resulting status (0 = ok, otherwise see printErrSD())
-//
-// NOTE: "secNum" is in the range [0..16383], and the sector addressing is continuos inside a "disk file";
-//       16383 = (512 * 32) - 1, where 512 is the number of emulated tracks, 32 is the number of emulated sectors
-//
 {
-  byte i;
-  return pf_lseek(((unsigned long) sectNum) << 9);
+  return (byte)f_lseek(&fileSD, ((FSIZE_t)sectNum) << 9);
 }
 
 // ------------------------------------------------------------------------------
 
 void printErrSD(byte opType, byte errCode, const char* fileName)
-// Print the error occurred during a SD I/O operation:
-//  * "OpType" is the operation that generated the error (0 = mount, 1= open, 2 = read,
-//     3 = write, 4 = seek);
-//  * "errCode" is the error code from the PetitFS library (0 = no error);
-//  * "fileName" is the pointer to the file name or NULL (no file name)
-//
-// ........................................................................
-//
-// Errors legend (from PetitFS library) for the implemented operations:
-//
-// ------------------
-// mountSD():
-// ------------------
-// NOT_READY
-//     The storage device could not be initialized due to a hard error or no medium.
-// DISK_ERR
-//     An error occured in the disk read function.
-// NO_FILESYSTEM
-//     There is no valid FAT partition on the drive.
-//
-// ------------------
-// openSD():
-// ------------------
-// NO_FILE
-//     Could not find the file.
-// DISK_ERR
-//     The function failed due to a hard error in the disk function, a wrong FAT structure or an internal error.
-// NOT_ENABLED
-//     The volume has not been mounted.
-//
-// ------------------
-// readSD() and writeSD():
-// ------------------
-// DISK_ERR
-//     The function failed due to a hard error in the disk function, a wrong FAT structure or an internal error.
-// NOT_OPENED
-//     The file has not been opened.
-// NOT_ENABLED
-//     The volume has not been mounted.
-// 
-// ------------------
-// seekSD():
-// ------------------
-// DISK_ERR
-//     The function failed due to an error in the disk function, a wrong FAT structure or an internal error.
-// NOT_OPENED
-//     The file has not been opened.
-//
-// ........................................................................
+// Print the error occurred during a SD I/O operation (FatFs R0.16 codes):
+//  "opType" = 0 : mount
+//             1 : open
+//             2 : read
+//             3 : write
+//             4 : seek
+//             5 : close / sync
 {
   if (errCode)
   {
-    consolePrint_P("\r\nIOS: SD error %u (",errCode);
+    consolePrint_P("\r\nIOS: SD error %u (", errCode);
     switch (errCode)
-    // See PetitFS implementation for the codes
     {
-      case 1: consolePrint_P("DISK_ERR"); break;
-      case 2: consolePrint_P("NOT_READY"); break;
-      case 3: consolePrint_P("NO_FILE"); break;
-      case 4: consolePrint_P("NOT_OPENED"); break;
-      case 5: consolePrint_P("NOT_ENABLED"); break;
-      case 6: consolePrint_P("NO_FILESYSTEM"); break;
-      default: consolePrint_P("UNKNOWN"); 
+      case FR_DISK_ERR:            consolePrint_P("DISK_ERR"); break;
+      case FR_INT_ERR:             consolePrint_P("INT_ERR"); break;
+      case FR_NOT_READY:           consolePrint_P("NOT_READY"); break;
+      case FR_NO_FILE:             consolePrint_P("NO_FILE"); break;
+      case FR_NO_PATH:             consolePrint_P("NO_PATH"); break;
+      case FR_INVALID_NAME:        consolePrint_P("INVALID_NAME"); break;
+      case FR_DENIED:              consolePrint_P("DENIED"); break;
+      case FR_EXIST:               consolePrint_P("EXIST"); break;
+      case FR_INVALID_OBJECT:      consolePrint_P("INVALID_OBJECT"); break;
+      case FR_WRITE_PROTECTED:     consolePrint_P("WRITE_PROTECTED"); break;
+      case FR_INVALID_DRIVE:       consolePrint_P("INVALID_DRIVE"); break;
+      case FR_NOT_ENABLED:         consolePrint_P("NOT_ENABLED"); break;
+      case FR_NO_FILESYSTEM:       consolePrint_P("NO_FILESYSTEM"); break;
+      case FR_TIMEOUT:             consolePrint_P("TIMEOUT"); break;
+      case FR_LOCKED:              consolePrint_P("LOCKED"); break;
+      case FR_NOT_ENOUGH_CORE:     consolePrint_P("NOT_ENOUGH_CORE"); break;
+      case FR_TOO_MANY_OPEN_FILES: consolePrint_P("TOO_MANY_OPEN_FILES"); break;
+      case FR_INVALID_PARAMETER:   consolePrint_P("INVALID_PARAMETER"); break;
+      default:                     consolePrint_P("UNKNOWN"); break;
     }
+
     consolePrint_P(" on ");
     switch (opType)
     {
@@ -4960,11 +5000,12 @@ void printErrSD(byte opType, byte errCode, const char* fileName)
       case 2: consolePrint_P("READ"); break;
       case 3: consolePrint_P("WRITE"); break;
       case 4: consolePrint_P("SEEK"); break;
-      default: consolePrint_P("UNKNOWN");
+      case 5: consolePrint_P("SYNC/CLOSE"); break;
+      default: consolePrint_P("UNKNOWN"); break;
     }
+
     consolePrint_P(" operation");
     if (fileName)
-    // Not a NULL pointer, so print file name too
     {
       consolePrint_P(" - File: %s", fileName);
     }
@@ -4999,10 +5040,13 @@ void printOsName(byte currentDiskSet)
   consolePrint_P("Disk Set %u", currentDiskSet);
   OsName[2] = currentDiskSet + 48;    // Set the Disk Set
   openSD(OsName);                     // Open file with the OS name
-  readSD(bufferSD, &numReadBytes);    // Read the OS name
+  readSD(bufferSD, 32);               // Read the OS name
+  closeSD();
   if (numReadBytes > 0)
   // Print the OS name
   {
+    if (numReadBytes < SD_SECTOR_SIZE)
+      bufferSD[numReadBytes] = '\0';
     consolePrint_P(" (%s)", (const char *)bufferSD);
   }
 }

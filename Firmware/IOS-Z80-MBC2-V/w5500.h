@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define NETCFG_MAGIC            42
-#define NETCFG_SOCK0_PWDLEN     20
+#define NETCFG_PWDLEN           20
 
 // ---------------------------------------------------------
 //  DEFINIZIONI HARDWARE
@@ -20,6 +20,9 @@
 #define SS_PORT                 PORTB     // SS_ port register
 #define SS_PINPORT              PINB      // SS_ physical electrical pin state register
 #define SS_PIN                  4
+
+#define W5500_BUFFER_SIZE_2K    0x02
+#define W5500_BUFFER_SIZE_4K    0x04
 
 // ---------------------------------------------------------
 //  W5500 COMMON REGISTERS
@@ -52,16 +55,6 @@
 #define Sn_RX_WR            0x002A
 
 #define Sn_KPALVTR          0x002F
-
-// ---------------------------------------------------------
-//  BUFFER SIZE DEFS AND MASKS
-//  2 SOCKET: MAX 8KB;
-//  4 SOCKET: MAX 4KB;
-//  8 SOCKET: MAX 2KB.
-// ---------------------------------------------------------
-#define S_TXBUF_MASK       0x0FFF                         // 4KB
-#define S_RXBUF_MASK       0x0FFF                         // 4KB
-#define BUF_SIZE_4K         0x04
 
 // ---------------------------------------------------------
 //  BLOCK SELECT PER SOCKET n
@@ -150,7 +143,8 @@ struct NetConfig {                        // check EE available space (EEPROM_NE
     uint8_t dns2[4];
     uint16_t tcpTimeout;
     uint8_t retries;
-    char sock0_password[NETCFG_SOCK0_PWDLEN + 1];
+    char sock0_password[NETCFG_PWDLEN + 1];
+    char ftp_password[NETCFG_PWDLEN + 1];
     uint8_t magic;
 };
 
@@ -166,6 +160,25 @@ void wizBurstRead(uint16_t, uint8_t, uint8_t *, uint16_t);
 void wizWrite(uint16_t, uint8_t block, uint8_t);
 void wizWrite16(uint16_t, uint8_t block, uint16_t);
 void wizBurstWrite(uint16_t, uint8_t, const uint8_t *, uint16_t);
+
+// ---------------------------------------------------------
+//  W5500 SOCKET HELPERS SHARED BY NETWORK SERVICES
+// ---------------------------------------------------------
+uint8_t w5500_socket_state(uint8_t sn);
+bool w5500_wait_command(uint8_t sn, uint16_t timeout_ms);
+bool w5500_close_socket(uint8_t sn, uint16_t timeout_ms);
+// Status bits returned by w5500_disconnect_socket().
+#define W5500_DISCON_CMD_TIMEOUT    0x01
+#define W5500_DISCON_STATE_TIMEOUT  0x02
+#define W5500_CLOSE_CMD_TIMEOUT     0x04
+uint8_t w5500_disconnect_socket(uint8_t sn, uint16_t command_timeout_ms,
+                                uint16_t wait_closed_ms);
+// Returns 0 on success, -1 on command timeout, -2 if OPEN did not reach
+// SOCK_INIT, or -3 if LISTEN did not reach SOCK_LISTEN.
+int8_t w5500_tcp_listen(uint8_t sn, uint16_t port, uint8_t keepalive,
+                        uint16_t timeout_ms);
+// False while the SD card is selected on the shared SPI bus.
+bool w5500_spi_bus_available(void);
 
 
 #endif

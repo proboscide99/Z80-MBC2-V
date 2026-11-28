@@ -20,12 +20,11 @@ const char PROXY_MAGIC[] = "PROXY TCP";
 //  LOCAL FUNCTIONS
 // ---------------------------------------------------------
 static uint8_t telnet_read_rx_byte(TelnetSession *, uint16_t);
-static uint8_t wait_command_done(uint8_t);
 static bool telnet_rx_push(TelnetSession *, uint8_t);
 static void telnet_negotiate_character_mode(TelnetSession *);
 static void telnet_write_char(TelnetSession *, uint8_t);
 static void telnet_tx_pop(TelnetSession *);
-static void telnet_write_block(TelnetSession *, const uint8_t *, uint16_t);
+static bool telnet_write_block(TelnetSession *, const uint8_t *, uint16_t);
 static void systemResetSafe(void);
 static void telnet_debug_regs(TelnetSession *);
 static bool parse_ip_string(char*, uint8_t*);
@@ -104,68 +103,26 @@ int8_t telnet_socket_listen(TelnetSession *s)
   uint16_t rx_wr = wizRead16(Sn_RX_WR, S_REG(s->sn));                           // alignment of RD/WR W5500 pointers is NOT needed
   wizWrite16(Sn_RX_RD, S_REG(s->sn), rx_wr);                                    // as it already does that when the socket is opened
   wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
-  if (wait_command_done(s->sn))
+  if (!w5500_wait_command(s->sn, 100))
   {
     SERIAL_PRINTF("[W5500] RECV timeout during flush on socket %u\r\n", s->sn);
 //    return -4;
   }
 */
 
-  wizWrite(Sn_CR, S_REG(s->sn), CR_CLOSE);                                      // CLOSE
-  if (wait_command_done(s->sn))
-  {
-    SERIAL_PRINTF("[W5500] CLOSE timeout on socket %u\r\n", s->sn);
+  int8_t result = w5500_tcp_listen(s->sn, s->port, 0x0C, 100);
+  if (result == -1) {
+    SERIAL_PRINTF("[W5500] Socket command timeout on socket %u\r\n", s->sn);
     return -1;
   }
-  
-  wizWrite(Sn_MR, S_REG(s->sn), MR_TCP);                                        // TCP
-
-  wizWrite16(Sn_PORT, S_REG(s->sn), s->port);                                   // PORT
-
-  wizWrite(Sn_CR, S_REG(s->sn), CR_OPEN);                                       // OPEN
-  if (wait_command_done(s->sn))
-  {
-    SERIAL_PRINTF("[W5500] OPEN timeout on socket %u\r\n", s->sn);
-    return -1;
-  }
-
-  if (wizRead(Sn_SR, S_REG(s->sn)) != SOCK_INIT)
-  {
+  if (result == -2) {
     SERIAL_PRINTF("[W5500] SOCK_INIT error on socket %u\r\n", s->sn);
-    return -2; 
+    return -2;
   }
-
-  wizWrite(Sn_KPALVTR, S_REG(s->sn), 0x0C);                                     // keep alive (5 sec * 0x0C = 1 minute)
-
-  wizWrite(Sn_CR, S_REG(s->sn), CR_LISTEN);                                     // LISTEN
-  if (wait_command_done(s->sn))
-  {
-    SERIAL_PRINTF("[W5500] LISTEN timeout on socket %u\r\n", s->sn);
-    return -1;
-  }
-
-  if (wizRead(Sn_SR, S_REG(s->sn)) != SOCK_LISTEN)
-  {
+  if (result == -3) {
     SERIAL_PRINTF("[W5500] SOCK_LISTEN error on socket %u\r\n", s->sn);
-    return -3; 
+    return -3;
   }
-  return 0;
-}
-
-
-// Restituisce 0 se OK, 1 se TIMEOUT
-static uint8_t wait_command_done(uint8_t sn)
-{
-  uint32_t timeout = 10000;
-
-  while (wizRead(Sn_CR, S_REG(sn)) != 0)
-  {
-    if (--timeout == 0)
-      return 1;
-  }
-#if DEBUG > 1
-  SERIAL_PRINTF("[W5500] cmd_done: remaining timeout %u\r\n", timeout);
-#endif
   return 0;
 }
 
@@ -181,7 +138,7 @@ void telnet_handler(void)
   // ---------------------------------------------------------
   //  SPI ARBITRATION: avoid conflicts with SD card
   // ---------------------------------------------------------
-  if (!((SS_PORT & SS_PINPORT) & (1 << SS_PIN)))
+  if (!w5500_spi_bus_available())
   {
 #if DEBUG > 1
     Serial.println(F("[W5500] SS_ conflict !!!"));
@@ -947,22 +904,36 @@ static void telnet_tx_pop(TelnetSession *s)
   while (s->tx_head != s->tx_tail)
   {
     uint8_t chunk[129];
-    uint8_t count = 0;
+    uint16_t count = 0;
+    uint16_t nextTail = s->tx_tail;
+    uint16_t free = wizRead16(Sn_TX_FSR, S_REG(s->sn));
+
+    if (free == 0)
+      return;
 
     // raccogli un blocco contiguo
-    while (s->tx_head != s->tx_tail && count < sizeof(chunk)-1)                 // -1 because we may have to encode two bytes
+    while (nextTail != s->tx_head)
     {
-      uint8_t b = s->tx_buf[s->tx_tail];
-      s->tx_tail = (s->tx_tail + 1) % TELNET_BUF_SIZE;
+      uint8_t b = s->tx_buf[nextTail];
+      uint8_t needed = (b == 0xFF && s->is_telnet) ? 2 : 1;
+      if (count + needed > sizeof(chunk) || count + needed > free)
+        break;
 
       chunk[count++] = b;
 
       if (b == 0xFF && s->is_telnet)                                            // if it is a true telnet client and databyte is 0xFF,
         chunk[count++] = 0xFF;                                                  // adds one more 0xFF byte (IAC escape)
+
+      nextTail = (nextTail + 1) % TELNET_BUF_SIZE;
     }
 
-    // invia il blocco
-    telnet_write_block(s, chunk, count);
+    if (count == 0)
+      return;
+
+    // Advance the software FIFO only after the complete block fits in W5500 TX memory.
+    if (!telnet_write_block(s, chunk, count))
+      return;
+    s->tx_tail = nextTail;
   }
 }
 
@@ -970,7 +941,7 @@ static void telnet_tx_pop(TelnetSession *s)
 // ---------------------------------------------------------
 //  TX BLOCK (SENDS A CHUNK OF DATA OVER TELNET)
 // ---------------------------------------------------------
-static void telnet_write_block(TelnetSession *s, const uint8_t *buf, uint16_t len)
+static bool telnet_write_block(TelnetSession *s, const uint8_t *buf, uint16_t len)
 {
 #if DEBUG > 1
   SERIAL_PRINTF("[W5500] TX %u bytes socket %u\r\n", len, s->sn);
@@ -983,10 +954,10 @@ static void telnet_write_block(TelnetSession *s, const uint8_t *buf, uint16_t le
   SERIAL_PRINTF("[W5500] S_TX_FSR[%u] %u\r\n", s->sn, free);
 #endif
   if (free < len)
-    len = free;
+    return false;
 
   if (len == 0)
-    return;
+    return true;
 
   s->last_rx_time = millis();                                                   // aggiorna timeout
 
@@ -1002,8 +973,9 @@ static void telnet_write_block(TelnetSession *s, const uint8_t *buf, uint16_t le
 
   // SEND
   wizWrite(Sn_CR, S_REG(s->sn), CR_SEND);
-  if (wait_command_done(s->sn))
+  if (!w5500_wait_command(s->sn, 100))
     SERIAL_PRINTF("[W5500] SEND timeout on socket %u\r\n", s->sn);
+  return true;                                                                // TX pointer was advanced; W5500 owns the queued bytes
 }
 
 
@@ -1052,21 +1024,12 @@ static uint8_t telnet_read_rx_byte(TelnetSession *s, uint16_t rd)
 void telnet_disconnect(TelnetSession *s)
 {
   SERIAL_PRINTF("[W5500] Disconnecting socket %u\r\n", s->sn);
-
-  wizWrite(Sn_CR, S_REG(s->sn), CR_DISCON);                                     // Sn_CR_DISCON (FIN)
-  if (wait_command_done(s->sn))
+  uint8_t result = w5500_disconnect_socket(s->sn, 100, 1000);
+  if (result & W5500_DISCON_CMD_TIMEOUT)
     SERIAL_PRINTF("[W5500] CR_DISCON timeout on socket %u\r\n", s->sn);
-  else
-  {
-    uint32_t t0 = millis();
-    while (wizRead(Sn_SR, S_REG(s->sn)) != SOCK_CLOSED) {                       // wait for SOCK_CLOSED (1000ms timeout)
-      if (millis() - t0 > 1000)
-        break;
-    }
-  }
-
-  wizWrite(Sn_CR, S_REG(s->sn), CR_CLOSE);                                      // Sn_CR_CLOSE anyway
-  if (wait_command_done(s->sn))
+  if (result & W5500_DISCON_STATE_TIMEOUT)
+    SERIAL_PRINTF("[W5500] SOCK_CLOSED timeout on socket %u\r\n", s->sn);
+  if (result & W5500_CLOSE_CMD_TIMEOUT)
     SERIAL_PRINTF("[W5500] CR_CLOSE timeout on socket %u\r\n", s->sn);
 }
 

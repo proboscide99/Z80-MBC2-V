@@ -189,6 +189,90 @@ void wizBurstWrite(uint16_t addr, uint8_t block_shifted, const uint8_t *buf, uin
   ETH_DESELECT();
 }
 
+// ---------------------------------------------------------
+//  SHARED SOCKET HELPERS
+// ---------------------------------------------------------
+uint8_t w5500_socket_state(uint8_t sn)
+{
+  return wizRead(Sn_SR, S_REG(sn));
+}
+
+bool w5500_wait_command(uint8_t sn, uint16_t timeout_ms)
+{
+  uint32_t start = millis();
+  while (wizRead(Sn_CR, S_REG(sn)) != 0) {
+    if (millis() - start >= timeout_ms)
+      return false;
+  }
+  return true;
+}
+
+bool w5500_close_socket(uint8_t sn, uint16_t timeout_ms)
+{
+  wizWrite(Sn_CR, S_REG(sn), CR_CLOSE);
+  return w5500_wait_command(sn, timeout_ms);
+}
+
+uint8_t w5500_disconnect_socket(uint8_t sn, uint16_t command_timeout_ms,
+                                uint16_t wait_closed_ms)
+{
+  uint8_t result = 0;
+
+  // DISCON is unnecessary for an already closed socket. If issued, only wait
+  // for the state transition after the command has completed successfully.
+  if (w5500_socket_state(sn) != SOCK_CLOSED) {
+    wizWrite(Sn_CR, S_REG(sn), CR_DISCON);
+    if (!w5500_wait_command(sn, command_timeout_ms)) {
+      result |= W5500_DISCON_CMD_TIMEOUT;
+    } else {
+      uint32_t start = millis();
+      while (w5500_socket_state(sn) != SOCK_CLOSED) {
+        if (millis() - start >= wait_closed_ms) {
+          result |= W5500_DISCON_STATE_TIMEOUT;
+          break;
+        }
+      }
+    }
+  }
+
+  // Always issue CLOSE to force local cleanup, even after a graceful timeout.
+  if (!w5500_close_socket(sn, command_timeout_ms))
+    result |= W5500_CLOSE_CMD_TIMEOUT;
+
+  return result;
+}
+
+int8_t w5500_tcp_listen(uint8_t sn, uint16_t port, uint8_t keepalive,
+                        uint16_t timeout_ms)
+{
+  if (!w5500_close_socket(sn, timeout_ms))
+    return -1;
+
+  wizWrite(Sn_MR, S_REG(sn), MR_TCP);
+  wizWrite16(Sn_PORT, S_REG(sn), port);
+  wizWrite(Sn_CR, S_REG(sn), CR_OPEN);
+  if (!w5500_wait_command(sn, timeout_ms))
+    return -1;
+  if (w5500_socket_state(sn) != SOCK_INIT)
+    return -2;
+
+  wizWrite(Sn_KPALVTR, S_REG(sn), keepalive);                  // Zero explicitly disables keep-alive
+
+  wizWrite(Sn_CR, S_REG(sn), CR_LISTEN);
+  if (!w5500_wait_command(sn, timeout_ms))
+    return -1;
+  return w5500_socket_state(sn) == SOCK_LISTEN ? 0 : -3;
+}
+
+// ---------------------------------------------------------
+// RETURNS TRUE IF SPI BUS IS NOT BUSY ON SD-CARD
+// ---------------------------------------------------------
+bool w5500_spi_bus_available(void)
+{
+  // Match both the output latch and the physical pin
+  return ((SS_PORT & SS_PINPORT) & (1 << SS_PIN)) != 0;
+}
+
 uint8_t spiTransfer(uint8_t data)
 {
   SPDR = data;
