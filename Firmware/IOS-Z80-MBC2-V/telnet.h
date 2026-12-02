@@ -53,6 +53,7 @@
 #define TFLAG_DISCONNECT        4         // '1' = client will be dropped
 #define TFLAG_PURGETXONCONN     8         // '1' = TX ring buffer is cleared on new connection
 #define TFLAG_FORCE_NEGO_C_M    0x10      // '1' = calls 'telnet_negotiate_character_mode' on any new connection, regardless of telnet / non telnet client type
+#define TFLAG_LAST_CR           0x20      // '1' = previous received byte was CR (0x0D)
 
 // ---------------------------------------------------------
 // STRUCTURES

@@ -1,6 +1,6 @@
 /* ------------------------------------------------------------------------------
 
-S220718-R281126 - HW ref: A060126
+S220718-R021226 - HW ref: A060126
 
 Based on original Z80-MBC2 project version S220718-R290823 IOS
 
@@ -264,6 +264,11 @@ S071225-R211126   Changed petitFS to FatFS for future FTP r/w access to sd-card.
 S071225-R281126   Working FTP server, active only when Z80 is IDLE (while system is in the main IOS menu) for remote sd-card disk_images and loaders management
                   flash 65186, ram 12716 (2048 bytes DSERIAL_RX_BUFFER_SIZE)
 
+S071225-R301126   Better handling of ESC sequences that might have caused problems in some parts of the menu (arrows keys)
+                  flash 65296, ram 12716
+
+S071225-R021226   Better handling of CR/LF sequences (LF discarding), now able to detect it in split packets
+                  flash 65132, ram 12716
 
 Tempi pre-modifiche BUSACK controllo pin @8MHz:
 
@@ -293,7 +298,7 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 
 #define   HW_REV        "A060126"
 #define   IO_SUBS_BEGIN "S071225"
-#define   IO_SUBS_END   "R281126"
+#define   IO_SUBS_END   "R021226"
 
 // ------------------------------------------------------------------------------
 //
@@ -765,6 +770,7 @@ void Z80_async_reset(void);
 uint8_t Read_FRAM(uint16_t, uint8_t *, uint8_t);
 uint8_t Write_FRAM(uint16_t, uint8_t *, uint8_t);
 void w5500_init(void);
+static bool ReadKeyCharWithTimeout(uint16_t, char *);
 
 // ------------------------------------------------------------------------------
 
@@ -4401,6 +4407,30 @@ bool ChangeNetworkConfig(void)
 
 // ------------------------------------------------------------------------------
 
+static bool ReadKeyCharWithTimeout(uint16_t timeoutMs, char *value)
+{
+  uint32_t start = millis();
+  while (millis() - start < timeoutMs)
+  {
+    // Keep both network services responsive while an ANSI key sequence is
+    // arriving in separate TCP packets.
+    if (eth_ok)
+    {
+      telnet_handler();
+      if (inTheMenu == 1)
+        FTP_handler();
+    }
+
+    if (InputAvailable())
+    {
+      *value = WaitAndBlink(BLK);
+      return true;
+    }
+    delay(1);
+  }
+  return false;
+}
+
 uint8_t ReadKey(char *digitOut)
 {
   char c = WaitAndBlink(BLK);
@@ -4430,31 +4460,24 @@ uint8_t ReadKey(char *digitOut)
   // ESC
   if (c == 0x1B)
   {
-    // wait to see if it's an ESC sequence or a single ESC keypress
-    uint32_t start = millis();
-    while (millis() - start < 100)
-    {
-      if (InputAvailable())
-      {
-        // other characters: ANSI escape sequence
-        char c1 = WaitAndBlink(BLK);
+    // ESC alone cancels; CSI (ESC [) and SS3 (ESC O) are cursor-key
+    // sequences. Poll the network while waiting because TCP can split them.
+    char c1, c2;
+    if (!ReadKeyCharWithTimeout(200, &c1))
+      return KEY_ESC;
 
-        if (c1 != '[')
-          return KEY_ESC;
+    if (c1 != '[' && c1 != 'O')
+      return KEY_ESC;
 
-        char c2 = WaitAndBlink(BLK);
+    if (!ReadKeyCharWithTimeout(200, &c2))
+      return KEY_NONE;
 
-        if (c2 == 'A') return KEY_UP;
-        if (c2 == 'B') return KEY_DOWN;
-        if (c2 == 'C') return KEY_RIGHT;
-        if (c2 == 'D') return KEY_LEFT;
+    if (c2 == 'A') return KEY_UP;
+    if (c2 == 'B') return KEY_DOWN;
+    if (c2 == 'C') return KEY_RIGHT;
+    if (c2 == 'D') return KEY_LEFT;
 
-        return KEY_NONE;
-      }
-    }
-
-    // no other characters: ESC
-    return KEY_ESC;
+    return KEY_NONE;
   }
 
   if (c == 'S')

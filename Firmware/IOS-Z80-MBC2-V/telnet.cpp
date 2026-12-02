@@ -190,7 +190,7 @@ void telnet_handler(void)
       s->iac_state = 0;
       s->last_iac_cmd = 0;
       s->is_telnet = false;                                                       // by default, not a telnet client (raw client)
-      s->telnet_flags &= ~TFLAG_DISCONNECT;                                       // clears any stale DISCONNECT REQUEST flag
+      s->telnet_flags &= ~(TFLAG_DISCONNECT | TFLAG_LAST_CR);                                       // clears any stale DISCONNECT REQUEST flag
 
       if (!(s->telnet_flags & TFLAG_FORCE_NEGO_C_M))                              // if IAC negotiation is not forced by 'TFLAG_FORCE_NEGO_C_M' flag:
       {
@@ -217,7 +217,7 @@ void telnet_handler(void)
       Serial.println(s->sn);
 #endif
 
-      s->telnet_flags &= ~(TFLAG_RAW_MODE | TFLAG_DISCONNECT);                    // terminates RAW mode and deactivates DISCONNECT REQUEST flag
+      s->telnet_flags &= ~(TFLAG_RAW_MODE | TFLAG_DISCONNECT | TFLAG_LAST_CR);                    // terminates RAW mode and deactivates DISCONNECT REQUEST flag
       if (s->sn == 0)
         s->telnet_flags &= ~TFLAG_CON_BRIDGE;                                     // on socket 0, also terminates IOS bridging to disable remote console
     }
@@ -629,31 +629,32 @@ void telnet_handler(void)
         b = 0x08;
       }
 
-    // CR/LF handling
-      if (b == 0x0D)
+      // ---------------------------------------------------------
+      //  CR/LF handling
+      // ---------------------------------------------------------
+      if (s->telnet_flags & TFLAG_LAST_CR)
       {
-#if DEBUG > 1
-        Serial.println(F("[TELNET] CR detected"));
-#endif
+        s->telnet_flags &= ~TFLAG_LAST_CR;
 
-        pushok = telnet_rx_push(s, 0x0D);
-
-//        uint8_t next = telnet_read_rx_byte(rd + 1);
-        // patch della presunta causa di caratteri fantasma
-        uint8_t next = 0xFF;
-        if (rx > 1)
-          next = telnet_read_rx_byte(s, rd + 1);
-
-        if (next == 0x0A || next == 0x00)
+        if (b == 0x0A || b == 0x00)
         {
 #if DEBUG > 1
           Serial.println(F("[TELNET] Consuming LF/NUL after CR"));
 #endif
           rd++;
-          rx--;
           wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);
           wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+          continue;
         }
+      }
+
+      if (b == 0x0D)
+      {
+#if DEBUG > 1
+        Serial.println(F("[TELNET] CR detected"));
+#endif
+        s->telnet_flags |= TFLAG_LAST_CR;
+        pushok = telnet_rx_push(s, 0x0D);
 
         rd++;
         wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);
