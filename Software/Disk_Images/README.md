@@ -5,7 +5,7 @@ You can prepare your sd-card using the original archive, then you may replace so
 | File | Description |
 | :--- | :--- |
 | **SD-S220718-R290823-v2** | Original Z80-MBC2 disk images |
-| **DS2N00.DSK** | Replacement for CP/M 3.0 drive A: with custom BIOS (Telnet device, ramdisk) |
+| **DS2N00.DSK** | Replacement for CP/M 3.0 drive A: with custom BIOS (Telnet device, ramdisk, > 8MB drives) |
 | **CPMLDR.COM** | Replacement for CP/M 3.0 loader (updates the release date printed at boot) |
 | **DS2N07.DSK** | Replacement for CP/M 3.0 drive H: (custom BIOS development disk) |
 
