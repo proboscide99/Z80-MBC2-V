@@ -1,4 +1,4 @@
-This modified CP/M 3.0 BIOS features an Ethernet **TELNET I/O device** and a **RAMDisk**.
+This modified CP/M 3.0 BIOS features an Ethernet **TELNET I/O device** and a **RAMDisk**.  
 It also provides handling of disk drives up to 32MBytes.
 
 It is based on the work of agn453 (agn453/Z80-MBC2-master) on the Z80-MBC2 CP/M 3.0 BIOS.
