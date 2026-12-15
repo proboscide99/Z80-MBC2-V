@@ -1,6 +1,6 @@
 /* ------------------------------------------------------------------------------
 
-S220718-R021226 - HW ref: A060126
+S220718-R131226 - HW ref: A060126
 
 Based on original Z80-MBC2 project version S220718-R290823 IOS
 
@@ -270,6 +270,10 @@ S071225-R301126   Better handling of ESC sequences that might have caused proble
 S071225-R021226   Better handling of CR/LF sequences (LF discarding), now able to detect it in split packets
                   flash 65132, ram 12716
 
+S071225-R131226   New 0xCA opcode that returns the number of 16KB (32 sectors/512 bytes per sector) tracks of opened .DSK file
+                  flash 65706, ram 12718
+
+
 Tempi pre-modifiche BUSACK controllo pin @8MHz:
 
 CP/M 3.0 --> prompt   8,5 sec
@@ -298,7 +302,7 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 
 #define   HW_REV        "A060126"
 #define   IO_SUBS_BEGIN "S071225"
-#define   IO_SUBS_END   "R021226"
+#define   IO_SUBS_END   "R131226"
 
 // ------------------------------------------------------------------------------
 //
@@ -690,6 +694,8 @@ byte          diskErr         = 19;       // SELDISK, SELSECT, SELTRACK, WRITESE
                                           //  error code
 uint16_t      numWriBytes;                // Number of written bytes after a writeSD() call
 byte          diskSet;                    // Current "Disk Set"
+uint16_t      maxTracks       = 0;        // Number of 16KB tracks (32 sectors, 512 bytes per sector) of the currently opened disk file
+
 
 // Ethernet
 extern NetConfig netcfg;
@@ -761,7 +767,7 @@ byte openSD(const char*);
 byte closeSD(void);
 byte readSD(void*, uint16_t);
 byte writeSD(void*, uint16_t);
-byte seekSD(word);
+byte seekSD(uint32_t);
 void printErrSD(byte, byte, const char*);
 void waitKey(void);
 void printOsName(byte);
@@ -1789,6 +1795,7 @@ void loop()
       // Opcode 0xC7  ETH REMOTE IP   5           // get the IP address and proxy state of the device connected to the selected socket (see SELTELNETSOCKET)
       // Opcode 0xC8  FRAMGETPARAMS   1           // get F-RAM transferred bytes
       // Opcode 0xC9  FRAMREAD        n           // F-RAM data read
+      // Opcode 0xCA  GETDISKTRKS     2           // get the number of tracks of the currently opened disk image file
       //
       // Opcode 0xFF  No operation    1
       //
@@ -1982,22 +1989,35 @@ void loop()
             SERIAL_PRINTF("[SELDISK] %u\r\n", ioData);
 #endif
 
-            if (ioData <= maxDiskNum)             // Valid disk number
+            if (ioData <= maxDiskNum)                             // Valid disk number
             // Set the name of the file to open as virtual disk, and open it
             {
-              diskName[2] = diskSet + 48;         // Set the current Disk Set
-              diskName[4] = (ioData / 10) + 48;   // Set the disk number
+              diskName[2] = diskSet + 48;                         // Set the current Disk Set
+              diskName[4] = (ioData / 10) + 48;                   // Set the disk number
               diskName[5] = ioData - ((ioData / 10) * 10) + 48;
-              diskErr = openSD(diskName);         // Open the "disk file" corresponding to the given disk number
-            }
-            else diskErr = 16;                    // Illegal disk number
+              diskErr = openSD(diskName);                         // Open the "disk file" corresponding to the given disk number
 
-#if DEBUG > 2                                     // 1 (higher level) because may happen when a S.O scans for volumes
+              if (!diskErr)
+                maxTracks = (uint16_t)(f_size(&fileSD) >> 14);    // 1 track = 32 sectors * 512 bytes = 16384 bytes
+              else
+                maxTracks = 0;
+            }
+            else
+            {
+              diskErr = 16;                                       // Illegal disk number
+              maxTracks = 0;
+            }
+
+#if DEBUG > 2                                                     // higher level because may happen when a S.O scans for volumes
             if (diskErr)
               SERIAL_PRINTF("[SELDISK] openSD %u error %u\r\n", ioData, diskErr);
 #endif
+
+#if DEBUG > 1
+            SERIAL_PRINTF("[SELDISK] %u: %u tracks\r\n", ioData, maxTracks);
+#endif
           break;
-  
+
           case  0x0A:
             // DISK EMULATION
             // SELTRACK - select the emulated track number (word splitted in 2 bytes in sequence: DATA 0 and DATA 1):
@@ -2035,7 +2055,7 @@ void loop()
 #if DEBUG > 2
               SERIAL_PRINTF("[SELTRACK] %u\r\n", trackSel);
 #endif
-              if ((trackSel < 512) && (sectSel < 32))
+              if ((trackSel < maxTracks) && (sectSel < 32))
               // Sector and track numbers valid
               {
                 diskErr = 0;                      // No errors
@@ -2048,10 +2068,8 @@ void loop()
               }
               ioOpcode = 0xFF;                    // All done. Set ioOpcode = "No operation"
 
-#if DEBUG > 1
               if (diskErr)
-                SERIAL_PRINTF("[SELTRACK] %u error %u\r\n", trackSel, diskErr);
-#endif
+                SERIAL_PRINTF("[SELTRACK] %u (max %u) error %u\r\n", trackSel, maxTracks, diskErr);
             }
             ioByteCnt++;
           break;
@@ -2082,7 +2100,7 @@ void loop()
 #endif
 
             sectSel = ioData;
-            if ((trackSel < 512) && (sectSel < 32))
+            if ((trackSel < maxTracks) && (sectSel < 32))
             // Sector and track numbers valid
             {
               diskErr = 0;                        // No errors
@@ -2094,10 +2112,8 @@ void loop()
               else diskErr = 18;                  // Illegal sector number
             }
 
-#if DEBUG > 1
             if (diskErr)
               SERIAL_PRINTF("[SELSECT] %u error %u\r\n", ioData, diskErr);
-#endif
           break;
   
           case  0x0C:
@@ -2138,16 +2154,14 @@ void loop()
 #if DEBUG > 2
               Serial.println(F("[WRITESEC] start"));
 #endif
-              if ((trackSel < 512) && (sectSel < 32) && (!diskErr))
+              if ((trackSel < maxTracks) && (sectSel < 32) && (!diskErr))
               // Sector and track numbers valid and no previous error; set the LBA-like logical sector
               {
-                diskErr = seekSD((trackSel << 5) | sectSel);  // Set the starting point inside the "disk file"
-                                                              //  generating a 14 bit "disk file" LBA-like 
-                                                              //  logical sector address created as TTTTTTTTTSSSSS
-#if DEBUG > 1
+                diskErr = seekSD(((uint32_t)trackSel << 5) | sectSel);  // Set the starting point inside the "disk file"
+                                                                        //  generating a 14+ bit "disk file" LBA-like 
+                                                                        //  logical sector address created as TTTTTTTTTSSSSS for a standard 8MB (512 tracks) disk
                 if (diskErr)
-                  SERIAL_PRINTF("[WRITESECT] seekSD %u error %u\r\n", ((trackSel << 5) | sectSel), diskErr);
-#endif
+                  SERIAL_PRINTF("[WRITESECT] seekSD %u error %u\r\n", (((uint32_t)trackSel << 5) | sectSel), diskErr);
               }
             }
             
@@ -2160,10 +2174,8 @@ void loop()
               {
                 diskErr = writeSD(bufferSD, SD_SECTOR_SIZE);
                 if (!diskErr && (numWriBytes < SD_SECTOR_SIZE)) diskErr = 19; // Reached an unexpected EOF
-#if DEBUG > 1
                 if (diskErr)
                   SERIAL_PRINTF("[WRITESECT] writeSD error %u\r\n", diskErr);
-#endif
 #if DEBUG > 2
                 Serial.println(F("[WRITESEC] end"));
 #endif
@@ -3080,26 +3092,22 @@ void loop()
 #if DEBUG > 2
               Serial.println(F("[READSEC] start"));
 #endif
-              if ((trackSel < 512) && (sectSel < 32) && (!diskErr))
+              if ((trackSel < maxTracks) && (sectSel < 32) && (!diskErr))
               // Sector and track numbers valid and no previous error; set the LBA-like logical sector
               {
-                diskErr = seekSD((trackSel << 5) | sectSel);    // Set the starting point inside the "disk file"
-                                                                //  generating a 14 bit "disk file" LBA-like 
-                                                                //  logical sector address created as TTTTTTTTTSSSSS
-#if DEBUG > 1
+                diskErr = seekSD(((uint32_t)trackSel << 5) | sectSel);  // Set the starting point inside the "disk file"
+                                                                        //  generating a 14+ bit "disk file" LBA-like 
+                                                                        //  logical sector address created as TTTTTTTTTSSSSS for a standard 8MB (512 tracks) disk
                 if (diskErr)
                   SERIAL_PRINTF("[READSECT] seekSD error %u\r\n", diskErr);
-#endif
               }
               if (!diskErr)
               // Read the entire 512-byte sector on SD into the buffer in a single operation
               {
                 diskErr = readSD(bufferSD, SD_SECTOR_SIZE);
                 if (!diskErr && (numReadBytes < SD_SECTOR_SIZE)) diskErr = 19; // Reached an unexpected EOF
-#if DEBUG > 1
                 if (diskErr)
                   SERIAL_PRINTF("[READSECT] readSD error %u\r\n", diskErr);
-#endif
               }
             }
             if (!diskErr) ioData = bufferSD[ioByteCnt];         // If no errors, exchange current data byte with the CPU
@@ -3378,6 +3386,24 @@ void loop()
             }
           break;
 
+          case 0xCA:
+            // GETDISKTRKS - return the 16-bit track count (16KB/track) of the currently selected disk (LSB, MSB)
+            //                I/O DATA:    D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                I/O DATA 0   D7 D6 D5 D4 D3 D2 D1 D0    LSB (1st data byte)
+            //                I/O DATA 1   D7 D6 D5 D4 D3 D2 D1 D0    MSB (2nd data byte)
+            if (!ioByteCnt)
+            {
+              ioData = lowByte(maxTracks);
+              ioByteCnt++;
+            }
+            else
+            {
+              ioData = highByte(maxTracks);
+              ioOpcode = 0xFF;                                          // All done. Set ioOpcode = "No operation"
+            }
+          break;
+
           default:
 //#if DEBUG > 0
             SERIAL_PRINTF("\r\n[PROTO] RD DATA (IN0) with invalid opcode 0x%02X, \r\n", ioOpcode);
@@ -3385,7 +3411,8 @@ void loop()
             ioOpcode = 0xFF;
           break;
         }
-        if ((ioOpcode != 0x84) && (ioOpcode != 0x86) && (ioOpcode != 0xC7) && (ioOpcode != 0xC9)) ioOpcode = 0xFF;  // All done for the single byte Opcodes. 
+        if ((ioOpcode != 0x84) && (ioOpcode != 0x86) && (ioOpcode != 0xC7) && (ioOpcode != 0xC9) && (ioOpcode != 0xCA))
+          ioOpcode = 0xFF;                                                                                          // All done for the single byte Opcodes. 
                                                                                                                     //  Set ioOpcode = "No operation"
       }
       DDRA = 0xFF;                                // Configure Z80 data bus D0-D7 (PA0-PA7) as output
@@ -4973,7 +5000,7 @@ byte writeSD(void* buffSD, uint16_t lenToWrite)
 
 // ------------------------------------------------------------------------------
 
-byte seekSD(word sectNum)
+byte seekSD(uint32_t sectNum)
 {
   return (byte)f_lseek(&fileSD, ((FSIZE_t)sectNum) << 9);
 }
