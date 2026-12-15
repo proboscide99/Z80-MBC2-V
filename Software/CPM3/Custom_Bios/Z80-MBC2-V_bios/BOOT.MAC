@@ -391,7 +391,7 @@ signon$msg:
 	defb	' (DEBUG)'
   endif
 	defb	cr,lf,'Z80-MBC2-V BIOS Modules: S200918, S210918-R030226, '
-	defb	'S220918-R180319, S290918-R310126,', cr,lf,' S170319'
+	defb	'S220918-R180319, S290918-R131226,', cr,lf,' S170319'
 	defb	cr,lf,lf,0
 
 	end

@@ -9,15 +9,17 @@
 ;
 ;******************************************************************************
 ;
-; VDISK.ASM - S290918-R310126
+; VDISK.ASM - S290918-R131226
 ; CP/M 3.0 VIRTUAL DISK ON SD BIOS MODULE FOR THE Z80-MBC2-V (HW ref. A060126)
 ;
-; Required IOS S220718-R190918 (or newer revisions until otherwise stated)
+; Required IOS S220718-R190918 (or newer revisions until otherwise stated;
+; IOS S071225-R131226+ with GETDISKTRKS 0CAh required for dynamic disk sizes)
 ;
 ; NOTE: Use the RMAC.COM relocatable assembler
 ;
 ; S290918           First release
-; S290918-R310126   Added RAMDISK on drive P: for -V variant
+; S290918-R310126   Added RAMDISK on drive P:
+; S290918-R131226   Auto-select 8MB/16MB/32MB DPB via GETDISKTRKS (0CAh)
 ;
 ;
 ;******************************************************************************
@@ -60,6 +62,7 @@ datetim$opc equ	084h		; DATETIME opcode
 errdsk$opc equ	085h		; ERRDISK opcode
 rdsect$opc equ	086h		; READSECT opcode
 sdmount$opc equ	087h		; SDMOUNT opcode
+getdskt$opc equ	0cah		; GETDISKTRKS opcode (2 bytes: LSB, MSB)
 
 	
 	public  @dtbl
@@ -96,6 +99,13 @@ sdmount$opc equ	087h		; SDMOUNT opcode
 ;
 ; EXTENDED DISK PARAMETER HEADER FOR 16 VIRTUAL DISKS (Z80-MBC2)
 ;
+; NOTE: All SD DPHs initially point to dpb$8m so GENCPM statically allocates
+;       512-byte ALV vectors for each drive. At cold boot, 'hdinit' queries
+;       the actual track count via GETDISKTRKS (0CAh) and sets DPH+12 to:
+;         - dpb$8m  (512 tracks,  4KB blocks,  512 dir entries  -> ALV = 512B)
+;         - dpb$16m (1024 tracks, 8KB blocks,  512 dir entries  -> ALV = 512B)
+;         - dpb$32m (2048 tracks, 16KB blocks, 1024 dir entries -> ALV = 512B)
+;
 ; -----------------------------------------------------------------------------
 
 				; EXTENDED DISK PARAMETER HEADER FOR DRIVE 0:
@@ -107,7 +117,7 @@ sdmount$opc equ	087h		; SDMOUNT opcode
 	defb	0		; RELATIVE DRIVE 0 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 
-dph0:	dph     0,idehd$dpb0,0
+dph0:	dph     0,dpb$8m,0
 
 ; -----------------------------------------------------------------------------
 
@@ -120,7 +130,7 @@ dph0:	dph     0,idehd$dpb0,0
 	defb	1		; RELATIVE DRIVE 1 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph1:	dph     0,idehd$dpb0,0
+dph1:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -133,7 +143,7 @@ dph1:	dph     0,idehd$dpb0,0
 	defb	2		; RELATIVE DRIVE 2 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph2:	dph     0,idehd$dpb0,0
+dph2:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -146,7 +156,7 @@ dph2:	dph     0,idehd$dpb0,0
 	defb	3		; RELATIVE DRIVE 3 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph3:	dph     0,idehd$dpb0,0
+dph3:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -159,7 +169,7 @@ dph3:	dph     0,idehd$dpb0,0
 	defb	4		; RELATIVE DRIVE 4 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph4:	dph     0,idehd$dpb0,0
+dph4:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -172,7 +182,7 @@ dph4:	dph     0,idehd$dpb0,0
 	defb	5		; RELATIVE DRIVE 5 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph5:	dph     0,idehd$dpb0,0
+dph5:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -185,7 +195,7 @@ dph5:	dph     0,idehd$dpb0,0
 	defb	6		; RELATIVE DRIVE 6 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph6:	dph     0,idehd$dpb0,0
+dph6:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -198,7 +208,7 @@ dph6:	dph     0,idehd$dpb0,0
 	defb	7		; RELATIVE DRIVE 7 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph7:	dph     0,idehd$dpb0,0
+dph7:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -211,7 +221,7 @@ dph7:	dph     0,idehd$dpb0,0
 	defb	8		; RELATIVE DRIVE 8 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph8:	dph     0,idehd$dpb0,0
+dph8:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -224,7 +234,7 @@ dph8:	dph     0,idehd$dpb0,0
 	defb	9		; RELATIVE DRIVE 9 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph9:	dph     0,idehd$dpb0,0
+dph9:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -237,7 +247,7 @@ dph9:	dph     0,idehd$dpb0,0
 	defb	10		; RELATIVE DRIVE 10 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph10:	dph     0,idehd$dpb0,0
+dph10:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -250,7 +260,7 @@ dph10:	dph     0,idehd$dpb0,0
 	defb	11		; RELATIVE DRIVE 11 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph11:	dph     0,idehd$dpb0,0
+dph11:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -263,7 +273,7 @@ dph11:	dph     0,idehd$dpb0,0
 	defb	12		; RELATIVE DRIVE 12 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph12:	dph     0,idehd$dpb0,0
+dph12:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -276,7 +286,7 @@ dph12:	dph     0,idehd$dpb0,0
 	defb	13		; RELATIVE DRIVE 13 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph13:	dph     0,idehd$dpb0,0
+dph13:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 
@@ -289,7 +299,7 @@ dph13:	dph     0,idehd$dpb0,0
 	defb	14		; RELATIVE DRIVE 14 ON THIS CONTROLLER
 	defb	0		; MEDIA TYPE
 	
-dph14:	dph     0,idehd$dpb0,0
+dph14:	dph     0,dpb$8m,0
 	
 ; -----------------------------------------------------------------------------
 ;
@@ -363,8 +373,41 @@ dph15:	dph     0,ram$dpb,0
 	cseg		; MAKE SURE DPB'S ARE IN COMMON MEMORY
 				; --------------------------
 
-idehd$dpb0:
-	dpb 512,32,512,4096,512,1,8000h
+dpb$8m:
+	dpb 512,32,512,4096,512,1,8000h         ; 8MB:  512 tracks, 4KB blocks, 512 entries
+;
+; We cannot use the dpb MACRO for disks >= 16MB (16-bit macro overflow in ZSM4)
+; (see the j4f note below)
+;
+; 16MB: 1024 tracks, 8KB blocks, 512 entries
+dpb$16m:
+	defw	128		; SPT: 128 logical 128-byte records per track
+	defb	6		; BSH: block shift for 8192-byte blocks
+	defb	63		; BLM: block mask for 8192-byte blocks
+	defb	3		; EXM: extent mask (8KB blocks, DSM > 255)
+	defw	2045		; DSM: ((1024 - 1) * 2) - 1 = 2045 (16,368 KB)
+	defw	511		; DRM: 512 directory entries - 1
+	defb	0c0h		; AL0: 2 directory blocks (16KB)
+	defb	000h		; AL1
+	defw	8000h		; CKS: non-removable media
+	defw	1		; OFF: 1 reserved boot track
+	defb	2		; PSH: physical shift for 512-byte sectors
+	defb	3		; PHM: physical mask for 512-byte sectors
+
+; 32MB: 2048 tracks, 16KB blocks, 1024 entries
+dpb$32m:
+	defw	128		; SPT: 128 logical 128-byte records per track
+	defb	7		; BSH: block shift for 16384-byte blocks
+	defb	127		; BLM: block mask for 16384-byte blocks
+	defb	7		; EXM: extent mask (16KB blocks, DSM > 255)
+	defw	2046		; DSM: ((2048 - 1) * 1) - 1 = 2046 (32,752 KB)
+	defw	1023		; DRM: 1024 directory entries - 1
+	defb	0c0h		; AL0: 2 directory blocks (32KB)
+	defb	000h		; AL1
+	defw	8000h		; CKS: non-removable media
+	defw	1		; OFF: 1 reserved boot track
+	defb	2		; PSH: physical shift for 512-byte sectors
+	defb	3		; PHM: physical mask for 512-byte sectors
 
 
 ;       RAMDISK DPB: 11 banchi da 32KB = 352KB totali. OK for 'rdisk_stbnk' = 4 (uses banks 4 - 15).
@@ -394,9 +437,89 @@ ram$dpb:
 	 endif
 
 ;----------------------- INITIALIZE THE HARD DISK  ----------------------------
+;
+; Called once per drive during cold boot by BIOSKRNL (d$init$loop).
+; Queries IOS opcode GETDISKTRKS (0CAh) and sets DPH+12 to:
+;   - dpb$8m  if maxTracks <= 512  (8MB,  4KB blocks,  512 entries)
+;   - dpb$16m if maxTracks <= 1024 (16MB, 8KB blocks,  512 entries)
+;   - dpb$32m if maxTracks => 2048 (32MB, 16KB blocks, 1024 entries)
+; Disables the drive in @dtbl if maxTracks == 0 (.DSK file missing).
+;
+; NOTE:
+; A 32MB disk is selected when .DSK file size is at least 32MB;
+; A 16MB disk is selected when .DSK file size is at least 16MB;
+; An 8MB disk is selected when .DSK file size is at least 8MB;
+; Disk is disabled if file size is less than 8MB.
+;
+;------------------------------------------------------------------------------
 	
 hdinit:	
-	ret			; Nothing to initialize
+	push	bc
+	push	de
+	push	hl
+
+	; Select relative disk (@rdrv) and read track count via GETDISKTRKS (0CAh)
+	ld	a, seldisk$opc
+	out	(sto$opcd), a
+	ld	a, (@rdrv)
+	out	(exc$wr$opcd), a
+	ld	(lastdsk), a
+
+	ld	a, getdskt$opc
+	out	(sto$opcd), a
+
+	in	a, (exc$rd$opcd)        ; LSB maxTracks (discarded)
+	in	a, (exc$rd$opcd)        ; A = MSB maxTracks
+
+	; Select DPB based on maxTracks
+	ld	bc, dpb$32m		; template for 32MB disk (16KB blocks, 1024 entries)
+        cp      8                       ; 8 * 256 = 2048 tracks (32MB)
+        jr      nc, hd_set_dpb
+
+	ld	bc, dpb$16m		; <= 1024 tracks -> 16MB (8KB blocks, 512 entries)
+        cp      4                       ; 4 * 256 = 1024 tracks (16MB)
+        jr      nc, hd_set_dpb
+
+	ld	bc, dpb$8m		; assumes <= 512 tracks -> 8MB (4KB blocks, 512 entries)
+        cp      2                       ; 2 * 256 = 512 tracks (8MB)
+        jr      c, hd_disable           ; if < 8MB, disk should be disabled
+
+hd_set_dpb:
+	; Fetch DPH address from @dtbl[(@adrv)] into HL and write BC into DPH+12
+        call    set_dtbladrv_hl
+	ld	e, (hl)
+	inc	hl
+	ld	d, (hl)                 ; DE = DPH address
+	ld	hl, 12
+	add	hl, de			; HL = &DPH.DPB
+	ld	(hl), c
+	inc	hl
+	ld	(hl), b
+	jr	hd_done
+
+set_dtbladrv_hl:
+; Sets HL = DTBL for '@adrv' (absolute) drive
+	ld	a, (@adrv)
+	add	a, a
+	ld	e, a
+	ld	d, 0
+	ld	hl, @dtbl
+	add	hl, de
+        ret
+
+hd_disable:
+; Set @dtbl[(@adrv)] = 0000h
+        call    set_dtbladrv_hl
+	xor	a
+	ld	(hl), a
+	inc	hl
+	ld	(hl), a
+
+hd_done:
+	pop	hl
+	pop	de
+	pop	bc
+	ret
 
 
 hdlogin:
@@ -843,3 +966,4 @@ HexDigitNum:
 ENDIF
 
 	end
+
