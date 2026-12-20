@@ -1,6 +1,6 @@
 /* ------------------------------------------------------------------------------
 
-S220718-R131226 - HW ref: A060126
+S220718-R201226 - HW ref: A060126
 
 Based on original Z80-MBC2 project version S220718-R290823 IOS
 
@@ -270,8 +270,11 @@ S071225-R301126   Better handling of ESC sequences that might have caused proble
 S071225-R021226   Better handling of CR/LF sequences (LF discarding), now able to detect it in split packets
                   flash 65132, ram 12716
 
-S071225-R131226   New 0xCA opcode that returns the number of 16KB (32 sectors/512 bytes per sector) tracks of opened .DSK file
+S071225-R131226   New 0xCA opcode that returns the number of 16KB (32 sectors/512 bytes per sector) tracks of opened .DSK file;
                   flash 65706, ram 12718
+
+S071225-R201226   250K and 500K serial speed added; array moved to flash to save ram
+                  flash 65710, ram 12678
 
 
 Tempi pre-modifiche BUSACK controllo pin @8MHz:
@@ -302,7 +305,7 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 
 #define   HW_REV        "A060126"
 #define   IO_SUBS_BEGIN "S071225"
-#define   IO_SUBS_END   "R131226"
+#define   IO_SUBS_END   "R201226"
 
 // ------------------------------------------------------------------------------
 //
@@ -530,17 +533,17 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 //
 // ------------------------------------------------------------------------------
 
-const byte    LD_HL            =  0x36;       // Z80 instruction: LD(HL), n
-const byte    INC_HL           =  0x23;       // Z80 instruction: INC HL
-const byte    LD_HLnn          =  0x21;       // Z80 instruction: LD HL, nn
-const byte    JP_nn            =  0xC3;       // Z80 instruction: JP nn
-const String  compTimeStr      = __TIME__;    // Compile timestamp string
-const String  compDateStr      = __DATE__;    // Compile datestamp string
-const byte    daysOfMonth[]    = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-const uint32_t baudIndex[]     = {600, 1200, 2400, 4800, 9600, 19200, 28800, 38400, 57600, 115200};
-const byte    maxBaudIndex     = 10;          // Max number of serial speed values
-const byte    maxDiskNum       = 99;          // Max number of virtual disks
-const byte    maxDiskSet       = 6;           // Number of configured Disk Sets
+const byte    LD_HL                 =  0x36;       // Z80 instruction: LD(HL), n
+const byte    INC_HL                =  0x23;       // Z80 instruction: INC HL
+const byte    LD_HLnn               =  0x21;       // Z80 instruction: LD HL, nn
+const byte    JP_nn                 =  0xC3;       // Z80 instruction: JP nn
+const String  compTimeStr           = __TIME__;    // Compile timestamp string
+const String  compDateStr           = __DATE__;    // Compile datestamp string
+const byte    daysOfMonth[]         = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+const uint32_t baudIndex[] PROGMEM  = {600, 1200, 2400, 4800, 9600, 19200, 28800, 38400, 57600, 115200, 250000, 500000};
+const byte    maxBaudIndex          = 12;          // Max number of serial speed values
+const byte    maxDiskNum            = 99;          // Max number of virtual disks
+const byte    maxDiskSet            = 6;           // Number of configured Disk Sets
 
 // Z80 programs images into flash and related constants
 const word  boot_A_StrAddr = 0xfd10;      // Payload A image starting address (flash)
@@ -842,7 +845,9 @@ void setup()
     diskSet = 0;
   }
 
-  uint32_t baudrate = baudIndex[EEPROM.read(EE_SERBAUD_ADDR)];
+//  uint32_t baudrate = baudIndex[EEPROM.read(EE_SERBAUD_ADDR)];
+  uint32_t baudrate = pgm_read_dword(&baudIndex[EEPROM.read(EE_SERBAUD_ADDR)]);
+
   Serial.begin(baudrate);
   delay(500);
 
@@ -1135,7 +1140,8 @@ void sysMenu(uint8_t bootm)
       if (!autoexecFlag) consolePrint_P("ON");
       else consolePrint_P("OFF");
       consolePrint_P(")\r\n");
-      consolePrint_P(" 8: Set serial port speed  (%lu)\r\n", baudIndex[EEPROM.read(EE_SERBAUD_ADDR)]);
+//      consolePrint_P(" 8: Set serial port speed  (%lu)\r\n", baudIndex[EEPROM.read(EE_SERBAUD_ADDR)]);
+      consolePrint_P(" 8: Set serial port speed  (%lu)\r\n", pgm_read_dword(&baudIndex[EEPROM.read(EE_SERBAUD_ADDR)]));
       consolePrint_P(" 9: Set Initial RAM Bank   (%u)", currentBank);
       if (currentBank != DEFAULT_RAM_BANK)
         consolePrint_P(" (WARNING: default is %u)", DEFAULT_RAM_BANK);
@@ -1219,7 +1225,8 @@ void sysMenu(uint8_t bootm)
           {
             // Print the current serial speed
             iCount = (byte)(iCount + 1) % maxBaudIndex;
-            consolePrint_P("\r ->%lu   \r", baudIndex[iCount]);
+//            consolePrint_P("\r ->%lu   \r", baudIndex[iCount]);
+            consolePrint_P("\r ->%lu   \r", pgm_read_dword(&baudIndex[iCount]));
             FlushSerials();                                                   // flush serial (always) and telnet (if bridge is enabled)
             inCh = WaitAndBlink(BLK);                                         // Wait a key
           }
