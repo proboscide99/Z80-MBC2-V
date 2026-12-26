@@ -8,12 +8,9 @@
 //  DEFINES
 // ---------------------------------------------------------
 #define MAX_TELNET_SESSIONS  2            // Max simultaneous Telnet sessions (socket indices 0..N-1). Maximum is 4.
-                                          // W5500 RX and TX RAM are each limited to 16KB total. Current layout:
-                                          //   Telnet sockets 0..1: 4KB each; FTP sockets 4..5: 2KB each (12KB used).
-                                          // If increasing this to 4, do not only change this define: in telnet.cpp
-                                          // allocate 2KB per Telnet socket (BUF_SIZE_4K must become 2KB too), and
-                                          // change BOTH masks below to 0x07FF.
-                                          // Then Telnet uses 8KB and FTP 4KB per direction (12KB total).
+                                          // If modified, check if 'TELNET_W5500_BUF_SIZE','TELNET_TXBUF_MASK' and 'TELNET_RXBUF_MASK'
+                                          // needs to be reduced to 2K.
+                                          // Also see and update notes in w5500.h at *** BUFFER SIZES ***
 
 #define TELNET_SPECIAL_CMDS   "\r\nCommands available with Z80 in RUN state\r\n" \
                                 "(\"E\" and \"R\" always enabled):\r\n\r\n" \
@@ -24,8 +21,8 @@
                                 "[pwd]E  Ethernet Reinit\r\n" \
                                 "[pwd]R  Board Hard Reset\r\n\r\n"
 
-#define TELNET_BUF_SIZE         1536      // software FIFO size
-#define ZOMBIE_TIMEOUT          2400000UL // 40 minutes base timeout
+#define TELNET_BUF_SIZE         1536                            // software FIFO size
+#define ZOMBIE_TIMEOUT          2400000UL                       // 40 minutes base timeout
 
 #define PROXYIPBUF_LEN          15
 
@@ -41,30 +38,30 @@
 //  4 SOCKET: MAX 4KB;
 //  8 SOCKET: MAX 2KB.
 // ------------------------------------------------------------
-#define TELNET_TXBUF_MASK       0x0FFF                         // 4KB mask
-#define TELNET_RXBUF_MASK       0x0FFF                         // 4KB mask
+#define TELNET_TXBUF_MASK       0x0FFF                          // 4KB mask
+#define TELNET_RXBUF_MASK       0x0FFF                          // 4KB mask
 #define TELNET_W5500_BUF_SIZE   W5500_BUFFER_SIZE_4K
 
 // ---------------------------------------------------------
 //  BITS IN 'telnet_flags'
 // ---------------------------------------------------------
-#define TFLAG_RAW_MODE          1         // '1' = RAW mode active
-#define TFLAG_CON_BRIDGE        2         // '1' = socket 0   : data from/to telnet is treated by IOS as received/sent from/to serial (remote console)
-                                          //     = socket >= 1: data received / sent is also forwarded to socket 0 / serial
-#define TFLAG_DISCONNECT        4         // '1' = client will be dropped
-#define TFLAG_PURGETXONCONN     8         // '1' = TX ring buffer is cleared on new connection
-#define TFLAG_FORCE_NEGO_C_M    0x10      // '1' = calls 'telnet_negotiate_character_mode' on any new connection, regardless of telnet / non telnet client type
-#define TFLAG_LAST_CR           0x20      // '1' = previous received byte was CR (0x0D)
+#define TFLAG_RAW_MODE          1                               // '1' = RAW mode active
+#define TFLAG_CON_BRIDGE        2                               // '1' = socket 0   : data from/to telnet is treated by IOS as received/sent from/to serial (remote console)
+                                                                //     = socket >= 1: data received / sent is also forwarded to socket 0 / serial
+#define TFLAG_DISCONNECT        4                               // '1' = client will be dropped
+#define TFLAG_PURGETXONCONN     8                               // '1' = TX ring buffer is cleared on new connection
+#define TFLAG_FORCE_NEGO_C_M    0x10                            // '1' = calls 'telnet_negotiate_character_mode' on any new connection, regardless of telnet / non telnet client type
+#define TFLAG_LAST_CR           0x20                            // '1' = previous received byte was CR (0x0D)
 
 // ---------------------------------------------------------
 // STRUCTURES
 // ---------------------------------------------------------
 // Struttura sessione TELNET (multi-socket)
 typedef struct {
-    uint8_t   sn;                         // socket number (0..7)
-    uint16_t  port;                       // TCP port
+    uint8_t   sn;                                               // socket number (0..7)
+    uint16_t  port;                                             // TCP port
 
-    uint8_t   last_state;                 // SOCK_*
+    uint8_t   last_state;                                       // SOCK_*
     uint8_t   telnet_cmd_state;
     uint8_t   telnet_flags;
     uint8_t   iac_state;
@@ -90,7 +87,7 @@ typedef struct {
     uint8_t   remoteIP[4];
 
     // proxy message parser state machine (real caller IP)
-    uint8_t proxy_state;                  // 0 = IDLE, 1 = PARSING, 2 = DONE
+    uint8_t proxy_state;                                        // 0 = IDLE, 1 = PARSING, 2 = DONE
     uint8_t proxy_ptr;
     uint8_t proxy_space_count;
     char proxy_ip_buf[PROXYIPBUF_LEN + 1];

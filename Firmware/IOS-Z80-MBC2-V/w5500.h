@@ -3,6 +3,12 @@
 
 #include <stdint.h>
 
+//*** BUFFER SIZES ***
+//
+// W5500 RX and TX RAM are each limited to 16KB total.
+// Current layout:
+// Telnet sockets 0..1: 4KB each; FTP sockets 4..5: 2KB each (12KB used).
+
 #define NETCFG_MAGIC            42
 #define NETCFG_PWDLEN           20
 
