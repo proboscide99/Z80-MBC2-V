@@ -21,19 +21,6 @@ extern byte inTheMenu;
 extern bool eth_ok;
 extern NetConfig netcfg;
 
-// ---------------------------------------------------------
-// DEFINES
-// ---------------------------------------------------------
-#define FTP_BUF_2K          W5500_BUFFER_SIZE_2K
-#define FTP_DATA_MASK       0x07FF
-#define FTP_CONTROL_MASK    0x07FF
-#define FTP_LINE_SIZE       128
-#define FTP_REPLY_SIZE      128
-#define FTP_PATH_SIZE       96
-#define FTP_COMMAND_BUDGET  96
-#define FTP_DATA_TIMEOUT    30000UL
-#define FTP_DATA_CAPACITY   2048
-
 enum FtpTransfer : uint8_t { FTP_XFER_NONE, FTP_XFER_RETR, FTP_XFER_STOR,
                              FTP_XFER_LIST, FTP_XFER_NLST, FTP_XFER_MLSD };
 
@@ -779,10 +766,10 @@ void FTP_init(void)
   ftpRunning = false;
   if (!eth_ok) return;
 
-  wizWrite(Sn_RXBUF_SIZE, S_REG(FTP_CONTROL_SOCKET), FTP_BUF_2K); // Allocate 2K RX/TX buffers
-  wizWrite(Sn_TXBUF_SIZE, S_REG(FTP_CONTROL_SOCKET), FTP_BUF_2K);
-  wizWrite(Sn_RXBUF_SIZE, S_REG(FTP_DATA_SOCKET), FTP_BUF_2K);
-  wizWrite(Sn_TXBUF_SIZE, S_REG(FTP_DATA_SOCKET), FTP_BUF_2K);
+  wizWrite(Sn_RXBUF_SIZE, S_REG(FTP_CONTROL_SOCKET), FTP_W5500_BUF_SIZE); // Allocate RX/TX buffers
+  wizWrite(Sn_TXBUF_SIZE, S_REG(FTP_CONTROL_SOCKET), FTP_W5500_BUF_SIZE);
+  wizWrite(Sn_RXBUF_SIZE, S_REG(FTP_DATA_SOCKET), FTP_W5500_BUF_SIZE);
+  wizWrite(Sn_TXBUF_SIZE, S_REG(FTP_DATA_SOCKET), FTP_W5500_BUF_SIZE);
 
   ftpRunning = true;
   if (w5500_tcp_listen(FTP_CONTROL_SOCKET, FTP_CONTROL_PORT, 0, 100) != 0)

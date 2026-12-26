@@ -2,6 +2,7 @@
 #define TELNET_H
 
 #include <stdint.h>
+#include "w5500.h"
 
 // ---------------------------------------------------------
 //  DEFINES
@@ -40,9 +41,9 @@
 //  4 SOCKET: MAX 4KB;
 //  8 SOCKET: MAX 2KB.
 // ------------------------------------------------------------
-#define S_TXBUF_MASK       0x0FFF                         // 4KB mask
-#define S_RXBUF_MASK       0x0FFF                         // 4KB mask
-#define BUF_SIZE_4K        W5500_BUFFER_SIZE_4K
+#define TELNET_TXBUF_MASK       0x0FFF                         // 4KB mask
+#define TELNET_RXBUF_MASK       0x0FFF                         // 4KB mask
+#define TELNET_W5500_BUF_SIZE   W5500_BUFFER_SIZE_4K
 
 // ---------------------------------------------------------
 //  BITS IN 'telnet_flags'

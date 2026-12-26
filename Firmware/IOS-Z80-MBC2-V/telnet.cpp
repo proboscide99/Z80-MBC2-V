@@ -77,8 +77,8 @@ void telnet_regs_init(void)
   for (uint8_t i = 0; i < MAX_TELNET_SESSIONS; i++)
   {
     // Buffer: 4KB RX, 4KB TX
-    wizWrite(Sn_RXBUF_SIZE, S_REG(i), BUF_SIZE_4K);
-    wizWrite(Sn_TXBUF_SIZE, S_REG(i), BUF_SIZE_4K);
+    wizWrite(Sn_RXBUF_SIZE, S_REG(i), TELNET_W5500_BUF_SIZE);
+    wizWrite(Sn_TXBUF_SIZE, S_REG(i), TELNET_W5500_BUF_SIZE);
   }
 }
 
@@ -966,7 +966,7 @@ static bool telnet_write_block(TelnetSession *s, const uint8_t *buf, uint16_t le
   uint16_t wr = wizRead16(Sn_TX_WR, S_REG(s->sn));
 
   // Burst write into TX buffer
-  wizBurstWrite((wr & S_TXBUF_MASK), S_TXB(s->sn), buf, len);
+  wizBurstWrite((wr & TELNET_TXBUF_MASK), S_TXB(s->sn), buf, len);
 
   // WR pointer update
   wr += len;
@@ -999,7 +999,7 @@ static void telnet_write_char(TelnetSession *s, uint8_t b)
 
   uint16_t wr = wizRead16(Sn_TX_WR, S_REG(s->sn));                              // WR pointer
 
-  wizWrite((wr & S_TXBUF_MASK), S_TXB(s->sn), b);                               // buffer write
+  wizWrite((wr & TELNET_TXBUF_MASK), S_TXB(s->sn), b);                          // buffer write
 
   wr++;                                                                         // pointer update
   wizWrite16(Sn_TX_WR, S_REG(s->sn), wr);
@@ -1014,7 +1014,7 @@ static void telnet_write_char(TelnetSession *s, uint8_t b)
 static uint8_t telnet_read_rx_byte(TelnetSession *s, uint16_t rd)
 {
   // calcolare indirizzo in base a s->sn
-  uint16_t addr = (rd & S_RXBUF_MASK);
+  uint16_t addr = (rd & TELNET_RXBUF_MASK);
   return wizRead(addr, S_RXB(s->sn));
 }
 
