@@ -6,7 +6,7 @@ Based on [xmodem80](https://github.com) by Mats Engstrom (SmallRoomLabs, MIT Lic
 
 - **XMODEM-1K (1024-byte `STX` packets + CRC-16 CCITT)** and **legacy XMODEM (128-byte `SOH` packets + Checksum/CRC-16)** supported automatically.
 - **Automatic Telnet RAW mode (`TFLAG_RAW_MODE`):** Both `XR` and `XS` automatically enable raw binary pass-through (`opcode 0x44`) on the active Telnet socket at startup and restore normal line/IAC handling on exit.
-- **Fast Z80 loops (`djnz`) and table-driven CRC-16** tuned for 5/10 MHz Z80 operation.
+- **Fast Z80 loops (`djnz`) and table-driven CRC-16**
 
 ## Usage
 
