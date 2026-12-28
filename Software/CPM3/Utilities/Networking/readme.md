@@ -1,6 +1,8 @@
 # NETUTILS — TCP/IP & Internet Utilities for Z80-MBC2-V (CP/M)
 
-A standalone suite of native CP/M networking tools written in K&R C for **HI-TECH C v3.09**, built on top of the Z80-MBC2-V IOS Network Extension.
+A standalone suite of native CP/M networking tools written in K&R C for **HI-TECH C v3.09**, built on top of the Z80-MBC2-V IOS Network Extension.  
+
+The compiler is on CP/M 3.0 drive C: as part of the standard sd-card content.
 
 ## Architecture
 
@@ -20,7 +22,9 @@ Following a **FujiNet-inspired offload model**, the Z80 CPU delegates socket man
 | **`NWTHR.COM`** | Plain-text weather forecast client via `wttr.in` | `NWTHR MODENA` |
 | **`NIRC.COM`** | Interactive IRC client (port `6667`) with automatic `PING`/`PONG` handling | `NIRC irc.libera.chat z80mbc2` |
 
-## Building with HI-TECH C v3.09 on CP/M located on drive C: (default):
+## Building with HI-TECH C v3.09 on CP/M)
+
+The library files and example programs should be located on the same drive (any drive).  
 
 Compile the shared network library once:
 ```text
