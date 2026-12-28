@@ -1,0 +1,1121 @@
+
+;*****************************************************************************
+; XR - Xmodem Receive for Z80 CP/M 2.2 using CON:
+; (c) 2017 Mats Engstrom, SmallRoomLabs - MIT License
+;
+; V1.00  04/01/2026  Versione iniziale
+; V1.10  08/01/2026  Cleanup; timings MBC2; retry bad checksum
+; V1.11  09/01/2026  Log silenzioso, fix logger, IF DEBUG, duplicati+diagnostica
+;*****************************************************************************
+
+; ===== Switch di compilazione =====
+CRC_16              equ     1                           ; 0 = checksum; 1 = CRC-16
+DEBUG               equ     0                           ; 0 = no debug; 1 = log traffico XMODEM ; 2 = include payload
+POST_LOG_DELAY_DSEC equ     50                          ; ritardo (circa) in decimi di secondi prima del DumpLog
+
+; ===== Common entry points and locations =====
+BOOT                equ     0000h                       ; Warm boot/Reset vector
+BDOS                equ     0005h                       ; BDOS function vector
+DFCB                equ     5Ch                         ; Default File Control Block
+DFCBcr              equ     DFCB+32                     ; Current record
+dbuf                equ     0080h
+
+; ===== BDOS function codes =====
+CLOSEFIL            equ     16                          ; Close File DE=FCBaddr A=handle (FFerr)
+DELFILE             equ     19                          ; Delete File DE=FCBaddr A=handle (FFerr)
+WRTSEQ              equ     21                          ; Write Sequential DE=FCBaddr A=status (00ok)
+FCREATE             equ     22                          ; Make File  DE=FCBaddr A=handle (FFerr)
+PUTDMA              equ     26                          ; Set DMA Address DE=addr
+
+; ===== ASCII codes (Hex Standard) =====
+SOH                 equ     01h                         ; Start of Heading (128B)
+STX                 equ     02h                         ; Start of Text (1024B / 1K)
+EOT                 equ     04h                         ; End of Transmission
+ACK                 equ     06h                         ; Acknowledge
+LF                  equ     0Ah                         ; Line Feed
+CR                  equ     0Dh                         ; Carriage Return
+NAK                 equ     15h                         ; Negative Acknowledge
+CAN                 equ     18h                         ; Cancel
+CRC_C               equ     43h                         ; 'C' (Inizio handshake CRC)
+
+
+; ===== LOG silenzioso: eventi (code, value) =====
+LOG_ENTRIES         equ     2048                        ; eventi registrabili nel log
+LOG_SIZE            equ     LOG_ENTRIES*2               ; dimensioni del buffer (2 bytes per evento)
+;
+; 2 byte per evento: code (tipo), value (dato)
+EV_CTL              equ     01h                         ; Byte controllo inatteso
+EV_SOH_STX          equ     02h                         ; Ricevuto SOH / STX (nel byte di dati)
+EV_PKTNO            equ     03h                         ; Numero pacchetto ricevuto (packet+1)
+EV_CSUMOK           equ     04h                         ; Checksum ok
+EV_CSUMKO           equ     05h                         ; Checksum mismatch
+EV_TIMEOUT          equ     06h                         ; Timeout per byte
+EV_DUP              equ     07h                         ; Pacchetto duplicato (ACK perso)
+EV_EOT1             equ     08h                         ; EOT (primo)
+EV_EOT2             equ     09h                         ; EOT (secondo)
+EV_CAN              equ     0Ah                         ; Cancel
+EV_FAILPN           equ     0Bh                         ; Numero pacchetto inatteso
+EV_CSUMKO_RECV      equ     0Ch                         ; checksum (mismatched) ricevuto
+EV_BYTEVAL          equ     0Dh                         ; value of received databyte
+EV_TX               equ     0Eh                         ; value of a transmitted byte
+
+
+; ===== Start of code =====
+        org     0100h
+
+        ld      (oldSP), SP                             ; salva SP
+        ld      SP, stackend                            ; nuovo stack
+
+IF DEBUG
+        ; init logger
+        ld      HL, log_buf                             ; init puntatore di scrittura per il log
+        ld      (log_wr_ptr), HL
+        xor     A
+        ld      (log_wrapped), A                        ; azzera flag wrap-around
+ENDIF
+
+        ld      DE, msgHeader
+        call    PrintString0
+
+        ld      A, (DFCB+1)                             ; filename presente?
+        cp      ' '
+        jp      Z, NoFileName
+
+        call    DeleteFile
+
+        ld      DE, DFCB
+        xor      A
+        ld      (DFCBcr), A
+        ld      C, FCREATE
+        call    BDOS
+        inc     A
+        jp      Z, FailCreateFile
+
+        xor     A                                       ; --- Verifica parametro facoltativo -T ---
+        ld      (useTelnet), A
+
+        ld      HL, 80h                                 ; Buffer DMA (lunghezza)
+        ld      B, (HL)                                 ; B = numero caratteri
+        inc     HL                                      ; Punta all'inizio della stringa
+        
+ScanArgs:
+        ld      A, B
+        or      A
+        jr      Z, EndArgs                              ; Fine stringa
+        ld      A, (HL)
+        cp      '-'                                     ; Trovato un flag?
+        jr      Z, CheckT
+        inc     HL
+        dec     B
+        jr      ScanArgs
+
+CheckT:
+        inc     HL
+        dec     B
+        jr      Z, EndArgs                              ; Trattino orfano alla fine
+        ld      A, (HL)
+        res     5, A                                    ; t -> T
+        cp      'T'
+        jr      NZ, ScanArgs                            ; Non è 'T', continua a cercare
+
+        ld      A, 1                                    ; Trovato "-T" !
+        ld      (useTelnet), A
+        ld      DE, msgTelnetMode                       ; Stampa conferma
+        call    PrintString0
+
+EndArgs:
+        ld      DE, 100h                                ; telnet RAW mode ON
+        call    SetTelnetRAW
+
+        ld      A, 1
+        ld      (pktNo), A
+        ld      A, 255-1
+        ld      (pktNo1c), A
+
+        xor     A
+        ld      (xmodem_1k_memo), A                     ; flag for 1k packets
+
+IF CRC_16
+        ld      C, CRC_C
+ELSE
+        ld      C, NAK
+ENDIF
+        call    CONOUT                                  ; invia subito il primo NAK/CRC_C
+
+;
+; Packet receive loop
+;
+GetNewPacket:
+        ld      A, 12                                   ; 12 attempts
+        ld      (retrycnt), A
+
+NPloop:
+        ld      A, 5                                    ; header byte timeout = 5 s (*12 attempts = 1 minute wait)
+        call    GetCharTmo
+        jr      NC, NotPacketTimeout
+
+        ld      HL, retrycnt
+        dec     (HL)
+        jp      Z, Failure
+
+IF CRC_16
+        ld      C, CRC_C
+ELSE
+        ld      C, NAK
+ENDIF
+        call    CONOUT
+        jr      NPloop
+
+; ===== Header check (SOH/STX/EOT/CAN/etc) =====
+NotPacketTimeout:
+IF DEBUG = 0
+        cp      EOT
+        jp      Z, Done
+        cp      CAN
+        jp      Z, Cancelled
+        cp      SOH                                     ; 128 bytes packet
+        jr      NZ, Cstx_1k
+IF CRC_16
+        ld      BC, 132
+ELSE
+        ld      BC, 131
+ENDIF
+        jr      RecvPacket
+Cstx_1k:
+        cp      STX                                     ; 1K packet (CRC is mandatory)
+        jr      NZ, NPloop
+        ld      BC, 1028
+        ld      (xmodem_1k_memo), A                     ; != 0 means at least one 1KB packet
+
+RecvPacket:
+        ld      HL, packet
+        ld      (HL), A                                 ; header byte saved for packet length
+        inc     HL
+ELSE
+        cp      EOT
+        jr      NZ, chk_can
+        ld      A, EV_EOT1
+        ld      B, 0
+        call    LogEv
+        jp      Done
+
+chk_can:
+        cp      CAN
+        jr      NZ, chk_soh
+        ld      A, EV_CAN
+        ld      B, 0
+        call    LogEv
+        jp      Cancelled
+
+chk_soh:
+        cp      SOH
+        jr      NZ, chk_stx
+        ld      B, A
+        ld      A, EV_SOH_STX
+        call    LogEv
+IF CRC_16
+        ld      BC, 132
+ELSE
+        ld      BC, 131
+ENDIF
+        ld      A, SOH
+        jr      RecvPacket_deb
+
+chk_stx:
+        cp      STX
+        jr      NZ, unexpected
+        ld      B, A
+        ld      A, EV_SOH_STX
+        call    LogEv
+        ld      BC, 1028                                ; xmodem-1k
+        ld      A, STX                                  ; restores A
+        ld      (xmodem_1k_memo), A                     ; != 0 means at least one 1KB packet
+
+RecvPacket_deb:
+        ld      HL, packet
+        ld      (HL), A
+        inc     HL
+        jr      GetRestOfPacket
+
+unexpected:
+        ld      B, A                                    ; value = byte inatteso
+        ld      A, EV_CTL
+        call    LogEv
+        jr      NPloop
+ENDIF
+
+;
+; RX Bytes loop (Fast-Path inline per Seriale, fallback GetCharTmo per Telnet)
+;
+;  131 bytes for xmodem
+;  132 bytes for xmodem-crc
+; 1028 bytes for xmodem-1k (crc mandatory)
+;
+GetRestOfPacket:
+        ld      A, (useTelnet)
+        or      A
+        jr      NZ, GetRestTelnet               ; Se Telnet, usa GetCharTmo
+
+; --- Fast-Path SERIALE ---
+GetRestSerLoop:
+        ld      DE, 0                           ; Timeout interno: 65536 cicli (~0.36s)
+        exx
+        ld      E, 6                            ; Timeout esterno: 6 x 0.36s = ~2.2s
+        exx
+WaitSerByte:
+        ld      A, 83h                          ; SYSFLAGS opcode
+        out     (1), A                          ; Porta 1 (NON tocca BC!)
+        in      A, (0)                          ; Porta 0 (NON tocca BC!)
+        and     4                               ; d2 SET = char available
+        jr      NZ, GotSerByteFast              ; Byte pronto!
+
+        dec     DE
+        ld      A, D
+        or      E
+        jr      NZ, WaitSerByte
+
+        exx
+        dec     E
+        exx
+        jr      NZ, WaitSerByte
+IF DEBUG
+        jr      .byte_timeout
+ELSE
+        jp      Failure
+ENDIF
+
+GotSerByteFast:
+        in      A, (1)                          ; Legge byte da porta 1
+        ld      (HL), A                         ; Salva nel buffer
+        inc     HL
+IF DEBUG = 2
+        exx
+        ld      B, A
+        ld      A, EV_BYTEVAL
+        call    LogEv
+        exx
+ENDIF
+        dec     BC                              ; Decrementa contatore byte pacchetto
+        ld      A, B
+        or      C
+        jr      NZ, GetRestSerLoop
+        jr      EndRestOfPacket
+
+; --- Ramo TELNET ---
+GetRestTelnet:
+        ld      A, 2
+        call    GetCharTmo                      ; 2 sec byte timeout
+IF DEBUG
+        jr      C, .byte_timeout
+ELSE
+        jp      C, Failure
+ENDIF
+        ld      (HL), A                         ; store received byte
+        inc     HL
+IF DEBUG = 2
+        exx
+        ld      B, A
+        ld      A, EV_BYTEVAL
+        call    LogEv
+        exx
+ENDIF
+        dec     BC
+        ld      A, C
+        or      B
+        jr      NZ, GetRestTelnet
+
+EndRestOfPacket:
+IF DEBUG
+        jr      AfterPacketRead
+
+.byte_timeout:
+        ld      A, EV_TIMEOUT
+        ld      B, 0
+        call    LogEv
+        jp      Failure
+
+AfterPacketRead:
+        ld      A, (packet+1)
+        ld      B, A
+        ld      A, EV_PKTNO
+        call    LogEv
+ENDIF
+
+; ===== Check packet number atteso / duplicato / inatteso
+        ld      A, (pktNo)                              ; atteso
+        ld      C, A
+        ld      A, (packet+1)                           ; ricevuto
+        cp      C
+        jp      Z, pk_ok
+
+        ld      A, (pktNo)                              ; duplicato? (pktNo-1)
+        dec     A
+        ld      B, A
+        ld      A, (packet+1)
+        cp      B
+        jr      Z, pk_dup
+IF DEBUG
+        ld      A, (packet+1)                           ; inatteso
+        ld      B, A
+        ld      A, EV_FAILPN
+        call    LogEv
+ENDIF
+        jp      Failure
+
+pk_dup:
+IF DEBUG
+        ld      A, (packet+1)
+        ld      B, A
+        ld      A, EV_DUP
+        call    LogEv
+ENDIF
+        ld      C, ACK
+        call    CONOUT
+        jp      GetNewPacket
+
+pk_ok:
+        ld      A, (pktNo1c)                            ; verifica 1-complemento
+        ld      C, A
+        ld      A, (packet+2)
+        cp      C
+        jp      NZ, Failure
+
+;
+; ===== CRC-16 check =====
+;
+IF CRC_16
+        ld      HL, packet+3                            ; payload pointer
+        ld      BC, 128                                 ; lenght
+        ld      A, (packet)                             ; header byte
+        cp      STX                                     ; if 'STX', xmodem-1k
+        jr      NZ, no1Kp
+        ld      BC, 1024
+no1Kp:
+        call    CalcCRC16                               ; CRC --> DE
+        ld      A, (HL)                                 ; HL points to first CRC byte received (MSB)
+        cp      D
+        jr      NZ, PktError
+        inc     HL
+        ld      A, (HL)                                 ; LSB CRC received
+        cp      E
+        jr      Z, ChkOk                                ; crc ok
+IF DEBUG
+        dec     HL                                      ; back to first received CRC byte (debug)
+ENDIF
+PktError:
+;
+; CRC error
+;
+IF DEBUG
+        ld      A, EV_CSUMKO                            ; MSB computed crc
+        ld      B, D
+        call    LogEv
+        ld      A, EV_CSUMKO                            ; LSB computed crc
+        ld      B, E
+        call    LogEv
+        ld      A, EV_CSUMKO_RECV                       ; MSB received crc
+        ld      B, (HL)
+        call    LogEv
+        inc     HL
+        ld      A, EV_CSUMKO_RECV                       ; LSB received crc
+        ld      B, (HL)
+        call    LogEv
+ENDIF
+ELSE
+        ; ===== Checksum 8-bit =====
+        ld      HL, packet+3
+        ld      B, 128
+        ld      A, 0
+csloop:
+        add     A, (HL)
+        inc     HL
+        djnz    csloop
+IF DEBUG
+        ld      B, A                                    ; computed checksum (for debug)
+ENDIF
+        xor     (HL)
+        jr      Z, ChkOk                                ; checksum ok
+;
+; Checksum error
+;
+IF DEBUG
+        ld      A, EV_CSUMKO                            ; checksum calcolato (gia' in B)
+        call    LogEv
+        ld      A, EV_CSUMKO_RECV                       ; checksum ricevuto
+        ld      B, (HL)
+        call    LogEv
+ENDIF
+ENDIF
+        ld      C, NAK                                  ; ask resend @@@ vedere se mandare 'CRC_C' in caso di CRC16 attivo
+        call    CONOUT
+        jp      GetNewPacket
+
+;
+; Stampa CRC/CHKSUM OK
+;
+ChkOk:
+IF DEBUG
+IF CRC_16
+        ld      A, EV_CSUMOK                            ; MSB crc OK
+        ld      B, D
+        call    LogEv
+        ld      A, EV_CSUMOK                            ; LSB crc OK
+        ld      B, E
+        call    LogEv
+ELSE
+        ld      A, EV_CSUMOK                            ; checksum OK (gia' in B)
+        call    LogEv
+ENDIF
+ENDIF
+
+
+;
+; ===== Disk Write =====
+;
+        ld      B, 1                                    ; Caso SOH: 1 settore da 128B
+        ld      A, (packet)                             ; Header byte (SOH o STX)
+        cp      STX
+        jr      NZ, Reti128
+        ld      B, 8                                    ; Caso STX: 8 settori da 128B (1024B)
+Reti128:
+
+StartWrite:
+        ld      DE, packet+3                            ; Inizio dati nel buffer
+WriteLoop:
+        push    BC                                      ; Salva il contatore settori
+        push    DE                                      ; Salva l'indirizzo dati corrente
+        ld      C, PUTDMA                               ; BDOS: SET DMA (standard CP/M)
+        call    5                                       ; Chiama BDOS
+
+        ld      DE, DFCB
+        ld      C, WRTSEQ                               ; BDOS: WRITE SEQUENTIAL (WRTSEQ)
+        call    5                                       ; Chiama BDOS
+
+        pop     DE                                      ; Recupera indirizzo dati
+        pop     BC                                      ; Recupera contatore settori
+
+        cp      0                                       ; Verifica successo (00h = OK)
+        jr      NZ, FailWrite                           ; Se errore, interrompi
+
+        ld      HL, 128
+        add     HL, DE                                  ; HL = DE + 128
+        ex      DE, HL                                  ; DE ora punta al prossimo blocco
+
+        djnz    WriteLoop                               ; Ripeti B volte (DJNZ usa solo B)
+
+;
+; ===== Aggiorna contatori & ACK =====
+;
+        ld      HL, pktNo
+        inc     (HL)
+        ld      HL, pktNo1c
+        dec     (HL)
+
+        ld      C, ACK
+        call    CONOUT
+        jp      GetNewPacket
+
+;
+; ===== BDOS helpers =====
+;
+DeleteFile:
+        ld      DE, DFCB
+        ld      C, DELFILE
+        jp      BDOS
+
+CloseFile:
+        ld      DE, DFCB
+        ld      C, CLOSEFIL
+        jp      BDOS
+
+Done:
+        call    CloseFile
+        ld      C, ACK
+        call    CONOUT
+        call    FlushXmodem
+
+        ld      A, 15
+        call    ArbiDelay
+
+        ld      DE, msgSucces1
+        call    PrintString0
+        call    PrintFilename
+        ld      DE, msgSucces2
+        call    PrintString0
+        ld      DE, msgSuccess_128
+        ld      A, (xmodem_1k_memo)                     ; if at least one packet was xmodem-1k,
+        and     A                                       ; prints a proper message
+        jr      Z, succ128
+        ld      DE, msgSuccess_1k
+succ128:
+        call    PrintString0
+        jr      Exit
+
+FailCreateFile:
+        call    FlushXmodem
+        ld      DE, msgFailCre
+        call    PrintString0
+        call    PrintFilename
+        ld      HL, msgCRLF
+        jr      Exit
+
+FailWrite:
+        ld      DE, msgFailWrt
+        jr      Die
+
+NoFileName:
+        ld      DE, msgNoFile
+        call    PrintString0
+        jr      Exit
+
+Failure:
+        ld      DE, msgFailure
+        jr      Die
+
+Cancelled:
+        ld      DE, msgCancel
+
+Die:
+        ld      A, 30
+        call    ArbiDelay
+        call    FlushXmodem
+        call    PrintString0
+        call    CloseFile
+        call    DeleteFile
+
+Exit:
+        ld      DE, 1                                   ; telnet RAW mode OFF
+        call    SetTelnetRAW
+
+IF DEBUG
+        ; --- nuovo: ritardo per dare tempo al trasmettitore ---
+        call    PostLogDelay
+
+        ; svuota eventuale prompt/eco del TX prima di stampare il log
+        call    FlushXmodem
+
+        ; stampa solo a fine (ASCII), nessun inquinamento RX
+        call    DumpLog
+ENDIF
+        ld      SP, (oldSP)
+        ret
+
+; ===== Timeout I/O =====
+; Attende fino a ~A secondi. Usa E'/H'/L' come contatori. Ritorna:
+; - Carry clear, A=char se ok
+; - Carry set se timeout
+GetCharTmo:
+        exx
+        ld      L, 0
+        ld      E, A
+        ld      A, (useTelnet)
+        or      A
+        jr      NZ, TmoTelnet           ; Se Telnet, usa il ramo dedicato
+
+; --- Ramo veloce SERIALE (CRT / Socket 0) ---
+VGetSerZ:
+        ld      H, 4Ah
+VGetSer:
+        ld      C, 1
+        ld      A, 83h                  ; SYSFLAGS opcode
+        out     (C), A
+        dec     C
+        in      A, (C)
+        and     4                       ; d2 SET = char available
+        jr      NZ, GotCharSer          ; Pronto! Legge subito senza rifare CONST!
+        dec     L
+        jr      NZ, VGetSer
+        dec     H
+        jr      NZ, VGetSer
+        dec     E
+        jr      NZ, VGetSerZ
+        exx
+        scf
+        ret
+
+GotCharSer:
+        inc     C                       ; C = 1 (porta dati CRT/seriale)
+        in      A, (C)                  ; Legge direttamente il carattere!
+        exx
+        or      A                       ; Azzera Carry
+        ret
+
+; --- Ramo TELNET (Socket 1) ---
+TmoTelnet:
+VGetTelZ:
+        ld      H, 4Ah
+VGetTel:
+        ld      C, 1
+        ld      A, 0C2h                 ; GETTELNETSTAT03
+        out     (C), A
+        dec     C
+        in      A, (C)
+        and     4
+        jr      NZ, GotCharTel
+        dec     L
+        jr      NZ, VGetTel
+        dec     H
+        jr      NZ, VGetTel
+        dec     E
+        jr      NZ, VGetTelZ
+        exx
+        scf
+        ret
+
+GotCharTel:
+        inc     C                       ; C = 1
+        ld      A, 0C4h                 ; TELNET RX SOCKET 1
+        out     (C), A
+        dec     C                       ; C = 0
+        in      A, (C)
+        exx
+        or      A                       ; Azzera Carry
+        ret
+
+; ===== Ritardo post-trasferimento (grossolano) =====
+; Attende circa POST_LOG_DELAY_DSEC decimi di secondo usando loop software.
+PostLogDelay:
+        ld      A, POST_LOG_DELAY_DSEC
+ArbiDelay:
+        ld      BC, 0
+PL_sec:
+        djnz    PL_sec
+        dec     C
+        jr      NZ, PL_sec
+        dec     A
+        jr      NZ, PL_sec
+        ret
+
+; ===== Stampa stringa terminata da '$' usando BDOS =====
+PrintString0:
+        ld      C, 9
+        jp      0005h
+
+; ===== Stampa B caratteri non-spazio =====
+PrintNoSpaceB:
+        push    BC
+        ld      A, (HL)
+        ld      C, A
+        cp      ' '
+        call    NZ, CONOUT
+        pop     BC
+        inc     HL
+        djnz    PrintNoSpaceB
+        ret
+
+; ===== Stampa filename da FCB =====
+PrintFilename:
+        ld      A, (DFCB)
+        or      A
+        jp      Z, PFnoDrive
+        add     A, '@'
+        ld      C, A
+        call    CONOUT
+        ld      C, ':'
+        call    CONOUT
+PFnoDrive:
+        ld      HL, DFCB+1
+        ld      B, 8
+        call    PrintNoSpaceB
+        ld      C, '.'
+        call    CONOUT
+        ld      B, 3
+        call    PrintNoSpaceB
+        ret
+
+; ===== BIOS I/O (machine specific) =====
+CONST:
+        ld      C, 1
+        ld      A, (useTelnet)
+        or      A
+        jr      Z, useCRT
+        ld      A, 0C2h                                 ; GETTELNETSTAT03
+        out     (C), A
+        dec     C
+        in      A, (C)
+        and     4                                       ; d2 SET = chars available for socket 1
+        ret
+useCRT:
+        ld      A, 83h
+        out     (C), A
+        dec     C
+        in      A, (C)
+        and     4                                       ; d2 SET = chars available for CRT / socket 0
+        ret
+
+CONIN:
+        call    CONST
+        jr      Z, CONIN
+        inc     C
+        ld      A, (useTelnet)
+        or      A
+        jr      Z, useCRT2
+        ld      A, 0C4h                                 ; TELNET RX SOCKET 1
+        out     (C), A
+        dec     C
+useCRT2:
+        in      A, (C)
+        ret
+
+CONOUT:
+IF DEBUG
+        ld      A, EV_TX                                ; transmitted byte
+        ld      B, C
+        call    LogEv
+ENDIF
+CONOUT_NODEB:
+        ld      A, (useTelnet)
+        or      A
+        jr      Z, useCRT3
+        ld      A, 46h                                  ; TELNET TX, SOCKET 1
+        jr      useCommon
+useCRT3:
+        ld      A, 1
+useCommon:
+        out     (1), A
+        ld      A, C
+        out     (0), A
+        ret
+
+SetTelnetRAW:
+        LD      BC, 4301h                               ; seltelnetsocket opcode
+        LD      A, (useTelnet)                          ; 0 = socket 0 (crt telnet), 1 = socket 1 (telnet device)
+        OUT     (C), B                                  ; write seltelnetsocket opcode
+        DEC     C
+        OUT     (C), A                                  ; selects the socket
+        INC     B                                       ; 0x44 = telnetflags
+        INC     C
+        OUT     (C), B                                  ; write telnetflags opcode
+        DEC     C
+        OUT     (C), D                                  ; SET bit mask
+        OUT     (C), E                                  ; RESET bit mask
+        ret
+
+;---------------------------------------------------------
+; FlushXmodem: svuota input e piccola attesa
+;---------------------------------------------------------
+FlushXmodem:
+        call    CONST
+        jr      Z, FlushDone
+        call    CONIN
+        jr      FlushXmodem
+FlushDone:
+        ld      BC, 0
+DelayInner_F:
+        dec     C
+        jr      NZ, DelayInner_F
+        djnz    DelayInner_F
+        ret
+
+
+IF CRC_16
+;---------------------------------------------------------
+; CalcCRC16: CRC-16 CCITT (0x1021) con lookup table.
+; Usa SOLO registri standard (AF, BC, DE, HL).
+; Input:  HL = Inizio dati, BC = Lunghezza (128 o 1024)
+; Output: DE = Valore CRC, HL punta alla fine dei dati
+;---------------------------------------------------------
+CalcCRC16:
+        ld      DE, 0                   ; Inizializza CRC a 0x0000 (XMODEM)
+
+crc_loop:
+        push    BC                      ; Salva contatore byte
+        ld      A, (HL)                 ; Legge byte dati
+        inc     HL                      ; Avanza puntatore buffer
+        push    HL                      ; Salva puntatore buffer
+
+        xor     D                       ; Indice tabella = CRC_hi ^ dato
+        ld      C, A
+        ld      B, 0                    ; BC = indice (0..255)
+
+        ld      HL, crctab_hi
+        add     HL, BC                  ; HL = &crctab_hi[idx]
+        ld      A, (HL)                 ; A = crctab_hi[idx]
+        xor     E                       ; D_nuovo = crctab_hi[idx] ^ vecchio_CRC_lo
+        ld      D, A
+
+        ld      HL, crctab_lo
+        add     HL, BC                  ; HL = &crctab_lo[idx]
+        ld      E, (HL)                 ; E_nuovo = crctab_lo[idx]
+
+        pop     HL                      ; Ripristina puntatore buffer
+        pop     BC                      ; Ripristina contatore byte
+        dec     BC
+        ld      A, B
+        or      C
+        jr      NZ, crc_loop
+        ret
+ENDIF
+
+IF DEBUG
+;---------------------------------------------------------
+; --- Routine: LogEv (A=code, B=value) ---
+; Scrive (code,value) nel buffer e avanza log_wr_ptr. Preserva HL.
+;---------------------------------------------------------
+LogEv:
+        push    HL
+        ld      HL, (log_wr_ptr)                        ; HL = write pointer
+        ld      (HL), A                                 ; code
+        inc     HL
+        ld      (HL), B                                 ; value
+        inc     HL
+
+        ld      A, H
+        cp      (log_buf_end >> 8)
+        jr      NZ, .no_wrap
+        ld      A, L
+        cp      (log_buf_end & 0FFh)
+        jr      NZ, .no_wrap
+        ld      HL, log_buf
+        ld      A, 1
+        ld      (log_wrapped), A
+
+.no_wrap:
+        ld      (log_wr_ptr), HL
+        pop     HL
+        ret
+
+;---------------------------------------------------------
+; Print LOG after communication end
+;---------------------------------------------------------
+DumpLog:
+;
+; Stampa indirizzo buffer e puntatore ultimo record
+;
+        ld      HL, log_buf                             ; stampa dall'inizio
+        ld      A, H
+        call    PrintHexA
+        ld      A, L
+        call    PrintHexA
+        ld      C, ' '
+        call    CONOUT_NODEB
+
+        ld      DE, (log_wr_ptr)                        ; puntatore di scrittura (primo libero)
+        ld      A, (log_wrapped)
+        and     A                                       ; se non ha fatto wrap-around...
+        jr      Z, NOWRAP                               ; ...i puntatori HL e DE vanno bene
+
+        ld      L, E                                    ; altrimenti inizio = primo non sovrascritto
+        ld      H, D                                    ; (il piu' vecchio)
+;
+; Stampa indirizzo di inizio e di fine log
+;
+NOWRAP:
+        ld      A, H
+        call    PrintHexA
+        ld      A, L
+        call    PrintHexA
+        ld      C, ' '
+        call    CONOUT_NODEB
+
+        ld      A, D
+        call    PrintHexA
+        ld      A, E
+        call    PrintHexA
+        ld      C, 0Ah
+        call    CONOUT_NODEB
+        ld      C, 0Dh
+        call    CONOUT_NODEB
+
+.dump_loopi:
+        xor     A
+        ld      (log_wrapped), A
+        ld      B, 16                                   ; record per riga
+.dump_loop:
+        ld      A, (HL)                                 ; code
+        cp      EV_BYTEVAL
+        jr      NZ, Stampatutto
+
+        ld      A, (log_wrapped)
+        cp      1                                       ; se prima non ha stampato code/value...
+        jr      NZ, Qcapo1                              ; ...non va a capo
+        ld      C, CR
+        call    CONOUT_NODEB
+        ld      C, LF
+        call    CONOUT_NODEB
+        ld      B, 16
+Qcapo1:
+        ld      A, 2
+        ld      (log_wrapped), A
+
+        inc     HL
+        ld      A, (HL)                                 ; value
+        inc     HL
+        call    PrintHexA
+        jr      Spaziaby
+
+Stampatutto:
+        ld      A, (log_wrapped)
+        cp      2                                       ; se prima non ha stampato code/value...
+        jr      NZ, Qcapo2                              ; ...non va a capo
+        ld      C, CR
+        call    CONOUT_NODEB
+        ld      C, LF
+        call    CONOUT_NODEB
+        ld      B, 16
+Qcapo2:
+        ld      A, 1
+        ld      (log_wrapped), A
+
+        ; stampa "[xx:yy] "
+        ld      C, '['
+        call    CONOUT_NODEB
+        ld      A, (HL)                                 ; code
+        inc     HL
+        call    PrintHexA
+        ld      C, ':'
+        call    CONOUT_NODEB
+        ld      A, (HL)                                 ; value
+        inc     HL
+        call    PrintHexA
+        ld      C, ']'
+        call    CONOUT_NODEB
+Spaziaby:
+        ld      C, ' '
+        call    CONOUT_NODEB
+
+        ld      A, H                                    ; wrap around puntatore di lettura
+        cp      (log_buf_end >> 8)
+        jr      NZ, .no_wrapr
+        ld      A, L
+        cp      (log_buf_end & 0FFh)
+        jr      NZ, .no_wrapr
+        ld      HL, log_buf
+.no_wrapr:
+        ; stop quando HL == DE
+        ld      A, H
+        cp      D
+        jr      NZ, .print
+        ld      A, L
+        cp      E
+        jr      Z, .done
+
+.print:
+        djnz    .dump_loop
+        ld      C, CR
+        call    CONOUT_NODEB
+        ld      C, LF
+        call    CONOUT_NODEB
+        jp      .dump_loopi
+
+.done:
+        ; newline finale per pulizia
+        ld      C, CR
+        call    CONOUT_NODEB
+        ld      C, LF
+        call    CONOUT_NODEB
+        ret
+
+; Helpers esadecimali
+
+; Stampa A in esadecimale: high nibble poi low nibble (carry-safe)
+PrintHexA:
+        push    AF
+
+        ; --- high nibble = (A >> 4) & 0x0F ---
+        rrca                                            ; rotate right circular
+        rrca
+        rrca
+        rrca
+        and     0Fh
+        call    PrintHexNibble
+
+        ; --- low nibble = A & 0x0F ---
+        pop     AF
+        and     0Fh
+        call    PrintHexNibble
+        ret
+
+PrintHexNibble:
+        and     0Fh
+        add     A, '0'
+        cp      '9'+1
+        jr      C, .digit
+        add     A, 7
+.digit:
+        ld      C, A
+        call    CONOUT_NODEB
+        ret
+ENDIF
+
+; ===== Message strings =====
+IF CRC_16
+msgHeader:      db      'CP/M XR - Xmodem-CRC receive v2.50', CR, LF, '$'
+ELSE
+msgHeader:      db      'CP/M XR - Z80 MBC2-V Xmodem receive v2.50', CR, LF, '$'
+ENDIF
+msgFailWrt:     db      CR, LF, 'Failed writing to disk', CR, LF, '$'
+msgFailure:     db      CR, LF, 'Transmission failed', CR, LF, '$'
+msgCancel:      db      CR, LF, 'Transmission cancelled', CR, LF, '$'
+msgSucces1:     db      CR, LF, 'File ', '$'
+msgSucces2:     db      ' received successfully', '$'
+msgSuccess_128: db      CR, LF, CR, LF, '$'
+msgSuccess_1k:  db      ' (xmodem-1k)', CR, LF, CR, LF, '$'
+msgFailCre:     db      'Failed creating file named ', '$'
+msgNoFile:      db      'Usage: xr [filename] <-t> (telnet socket 1)', CR, LF, '$'
+msgCRLF:        db      CR, LF, '$'
+msgTelnetMode:  db      'Telnet mode', CR, LF, '$'
+
+IF CRC_16
+crctab_hi:
+        db      000h, 010h, 020h, 030h, 040h, 050h, 060h, 070h, 081h, 091h, 0A1h, 0B1h, 0C1h, 0D1h, 0E1h, 0F1h
+        db      012h, 002h, 032h, 022h, 052h, 042h, 072h, 062h, 093h, 083h, 0B3h, 0A3h, 0D3h, 0C3h, 0F3h, 0E3h
+        db      024h, 034h, 004h, 014h, 064h, 074h, 044h, 054h, 0A5h, 0B5h, 085h, 095h, 0E5h, 0F5h, 0C5h, 0D5h
+        db      036h, 026h, 016h, 006h, 076h, 066h, 056h, 046h, 0B7h, 0A7h, 097h, 087h, 0F7h, 0E7h, 0D7h, 0C7h
+        db      048h, 058h, 068h, 078h, 008h, 018h, 028h, 038h, 0C9h, 0D9h, 0E9h, 0F9h, 089h, 099h, 0A9h, 0B9h
+        db      05Ah, 04Ah, 07Ah, 06Ah, 01Ah, 00Ah, 03Ah, 02Ah, 0DBh, 0CBh, 0FBh, 0EBh, 09Bh, 08Bh, 0BBh, 0ABh
+        db      06Ch, 07Ch, 04Ch, 05Ch, 02Ch, 03Ch, 00Ch, 01Ch, 0EDh, 0FDh, 0CDh, 0DDh, 0ADh, 0BDh, 08Dh, 09Dh
+        db      07Eh, 06Eh, 05Eh, 04Eh, 03Eh, 02Eh, 01Eh, 00Eh, 0FFh, 0EFh, 0DFh, 0CFh, 0BFh, 0AFh, 09Fh, 08Fh
+        db      091h, 081h, 0B1h, 0A1h, 0D1h, 0C1h, 0F1h, 0E1h, 010h, 000h, 030h, 020h, 050h, 040h, 070h, 060h
+        db      083h, 093h, 0A3h, 0B3h, 0C3h, 0D3h, 0E3h, 0F3h, 002h, 012h, 022h, 032h, 042h, 052h, 062h, 072h
+        db      0B5h, 0A5h, 095h, 085h, 0F5h, 0E5h, 0D5h, 0C5h, 034h, 024h, 014h, 004h, 074h, 064h, 054h, 044h
+        db      0A7h, 0B7h, 087h, 097h, 0E7h, 0F7h, 0C7h, 0D7h, 026h, 036h, 006h, 016h, 066h, 076h, 046h, 056h
+        db      0D9h, 0C9h, 0F9h, 0E9h, 099h, 089h, 0B9h, 0A9h, 058h, 048h, 078h, 068h, 018h, 008h, 038h, 028h
+        db      0CBh, 0DBh, 0EBh, 0FBh, 08Bh, 09Bh, 0ABh, 0BBh, 04Ah, 05Ah, 06Ah, 07Ah, 00Ah, 01Ah, 02Ah, 03Ah
+        db      0FDh, 0EDh, 0DDh, 0CDh, 0BDh, 0ADh, 09Dh, 08Dh, 07Ch, 06Ch, 05Ch, 04Ch, 03Ch, 02Ch, 01Ch, 00Ch
+        db      0EFh, 0FFh, 0CFh, 0DFh, 0AFh, 0BFh, 08Fh, 09Fh, 06Eh, 07Eh, 04Eh, 05Eh, 02Eh, 03Eh, 00Eh, 01Eh
+
+crctab_lo:
+        db      000h, 021h, 042h, 063h, 084h, 0A5h, 0C6h, 0E7h, 008h, 029h, 04Ah, 06Bh, 08Ch, 0ADh, 0CEh, 0EFh
+        db      031h, 010h, 073h, 052h, 0B5h, 094h, 0F7h, 0D6h, 039h, 018h, 07Bh, 05Ah, 0BDh, 09Ch, 0FFh, 0DEh
+        db      062h, 043h, 020h, 001h, 0E6h, 0C7h, 0A4h, 085h, 06Ah, 04Bh, 028h, 009h, 0EEh, 0CFh, 0ACh, 08Dh
+        db      053h, 072h, 011h, 030h, 0D7h, 0F6h, 095h, 0B4h, 05Bh, 07Ah, 019h, 038h, 0DFh, 0FEh, 09Dh, 0BCh
+        db      0C4h, 0E5h, 086h, 0A7h, 040h, 061h, 002h, 023h, 0CCh, 0EDh, 08Eh, 0AFh, 048h, 069h, 00Ah, 02Bh
+        db      0F5h, 0D4h, 0B7h, 096h, 071h, 050h, 033h, 012h, 0FDh, 0DCh, 0BFh, 09Eh, 079h, 058h, 03Bh, 01Ah
+        db      0A6h, 087h, 0E4h, 0C5h, 022h, 003h, 060h, 041h, 0AEh, 08Fh, 0ECh, 0CDh, 02Ah, 00Bh, 068h, 049h
+        db      097h, 0B6h, 0D5h, 0F4h, 013h, 032h, 051h, 070h, 09Fh, 0BEh, 0DDh, 0FCh, 01Bh, 03Ah, 059h, 078h
+        db      088h, 0A9h, 0CAh, 0EBh, 00Ch, 02Dh, 04Eh, 06Fh, 080h, 0A1h, 0C2h, 0E3h, 004h, 025h, 046h, 067h
+        db      0B9h, 098h, 0FBh, 0DAh, 03Dh, 01Ch, 07Fh, 05Eh, 0B1h, 090h, 0F3h, 0D2h, 035h, 014h, 077h, 056h
+        db      0EAh, 0CBh, 0A8h, 089h, 06Eh, 04Fh, 02Ch, 00Dh, 0E2h, 0C3h, 0A0h, 081h, 066h, 047h, 024h, 005h
+        db      0DBh, 0FAh, 099h, 0B8h, 05Fh, 07Eh, 01Dh, 03Ch, 0D3h, 0F2h, 091h, 0B0h, 057h, 076h, 015h, 034h
+        db      04Ch, 06Dh, 00Eh, 02Fh, 0C8h, 0E9h, 08Ah, 0ABh, 044h, 065h, 006h, 027h, 0C0h, 0E1h, 082h, 0A3h
+        db      07Dh, 05Ch, 03Fh, 01Eh, 0F9h, 0D8h, 0BBh, 09Ah, 075h, 054h, 037h, 016h, 0F1h, 0D0h, 0B3h, 092h
+        db      02Eh, 00Fh, 06Ch, 04Dh, 0AAh, 08Bh, 0E8h, 0C9h, 026h, 007h, 064h, 045h, 0A2h, 083h, 0E0h, 0C1h
+        db      01Fh, 03Eh, 05Dh, 07Ch, 09Bh, 0BAh, 0D9h, 0F8h, 017h, 036h, 055h, 074h, 093h, 0B2h, 0D1h, 0F0h
+ENDIF
+
+; ===== Variables =====
+oldSP:          ds      2
+retrycnt:       ds      1
+chksum:         ds      1
+pktNo:          ds      1
+pktNo1c:        ds      1
+xmodem_1k_memo  ds      1
+useTelnet:      ds      1
+packet:         ds      1                               ; SOH
+                ds      1                               ; Packet No
+                ds      1                               ; ~Packet No
+                ds      1024                            ; data (128B / 1KB)
+                ds      2                               ; Checksum / CRC-16
+
+; --- LOG variables ---
+log_buf:        ds      LOG_SIZE
+log_buf_end     equ     $
+log_wr_ptr:     ds      2                               ; write pointer
+log_wrapped:    ds      1                               ; 0 = no wrap, 1 = wrapped
+
+stack:          ds      256
+stackend:       equ     $
+
+        end
+

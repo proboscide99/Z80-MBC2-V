@@ -1,0 +1,567 @@
+;*****************************************************************************
+; XS - High-Speed Xmodem / Xmodem-1K Send for Z80 CP/M 2.2 using CON:
+; Based on XS by Mats Engstrom, SmallRoomLabs (MIT License)
+; Extended with 1024-byte STX packets, table-driven CRC-16, and fast djnz loops
+;*****************************************************************************
+;
+;    Common entry points and locations
+;
+BOOT:       EQU     0000h       ; Warm boot/Reset vector
+BDOS:       EQU     0005h       ; BDOS function vector
+DFCB:       EQU     5CH         ; Default File Control Block
+DFCBcr:     EQU     DFCB+32     ; Current record
+dbuf:       EQU     0080h
+
+;
+; BDOS function codes
+;
+OPENFIL:    EQU     15          ; Open File DE=FCBaddr A=handle (FFerr)
+CLOSEFIL:   EQU     16          ; Close File DE=FCBaddr A=handle (FFerr)
+READSEQ:    EQU     20          ; Read Sequential DE=FCBaddr A=status (00ok)
+PUTDMA:     EQU     26          ; Set DMA Address DE=addr
+
+;
+; ASCII codes
+;
+LF:         EQU     'J'-40h     ; ^J LF
+CR:         EQU     'M'-40h     ; ^M CR/ENTER
+SOH:        EQU     'A'-40h     ; ^A CTRL-A (128-byte packet)
+STX:        EQU     'B'-40h     ; ^B CTRL-B (1024-byte packet)
+EOT:        EQU     'D'-40h     ; ^D = End of Transmission
+ACK:        EQU     'F'-40h     ; ^F = Positive Acknowledgement
+NAK:        EQU     'U'-40h     ; ^U = Negative Acknowledgement
+CAN:        EQU     'X'-40h     ; ^X = Cancel
+CRCCHR:     EQU     'C'         ; 'C' = Request CRC / 1K mode
+
+;
+; Start of code
+;
+        ORG     0100h
+
+        ld      (oldSP),SP      ; Save original stack pointer
+        ld      SP,stackend     ; Set new stack pointer
+
+        ld      HL,msgHeader    ; Print a greeting
+        call    PrintString0
+
+        ld      A,(DFCB+1)      ; Check if we got a filename
+        cp      ' '
+        jp      Z,NoFileName
+
+        ld      DE,DFCB         ; Then open existing file
+        ld      A,0             ; Start at block 0
+        ld      (DFCBcr),A
+        ld      C,OPENFIL
+        call    BDOS            ; Returns A=255 if error opening
+        inc     A
+        jp      Z,FailOpenFile
+
+        ld      DE,100h         ; Enable RAW mode in telnet handler
+        call    SetTelnetRAW
+
+        ld      A,1             ; The first packet is number 1
+        ld      (pktNo),A
+        ld      A,255-1         ; Also store the 1-complement of it
+        ld      (pktNo1c),A
+        xor     A
+        ld      (crcMode),A     ; Default: checksum until 'C' received
+        ld      (eofFlag),A
+
+;
+; Wait for initial 'C' (CRC/1K) or NAK (Checksum 128B) from receiver
+;
+WaitInit:
+        ld      A,60            ; 60 Seconds timeout before giving up
+        call    GetCharTmo
+        jp      C,Failure
+
+        cp      CAN
+        jp      Z,Cancelled
+        cp      CRCCHR          ; Receiver wants CRC-16 / 1K?
+        jr      Z,StartCRC
+        cp      NAK             ; Receiver wants legacy 128B checksum?
+        jr      Z,StartChk
+        jp      WaitInit
+
+StartCRC:
+        ld      A,1
+        ld      (crcMode),A
+StartChk:
+        call    BuildPacket     ; Read next block (1024B or 128B) and compute CRC/chk
+        or      A
+        jp      NZ,Done         ; Empty file -> send EOT immediately
+
+TransmitPacket:
+        ld      HL,packet
+        ld      A,(crcMode)
+        or      A
+        jr      NZ,Xmit1K
+
+        ; --- Fast 128B path (single djnz loop, zero 16-bit overhead) ---
+        ld      B,132
+xmit128:
+        ld      C,(HL)
+        push    HL
+        push    BC
+        call    CONOUT
+        pop     BC
+        pop     HL
+        inc     HL
+        djnz    xmit128
+        jp      WaitForReply
+
+        ; --- Fast 1024B path (4 x 256 djnz blocks + 5 bytes = 1029 bytes) ---
+Xmit1K:
+        ld      D,4
+xmit1K_blk:
+        ld      B,0             ; 256 bytes per block
+xmit1K_b:
+        ld      C,(HL)
+        push    HL
+        push    BC
+        push    DE
+        call    CONOUT
+        pop     DE
+        pop     BC
+        pop     HL
+        inc     HL
+        djnz    xmit1K_b
+        dec     D
+        jr      NZ,xmit1K_blk
+
+        ld      B,5             ; Remaining 5 bytes (3 header + 2 CRC)
+xmit1K_rem:
+        ld      C,(HL)
+        push    HL
+        push    BC
+        call    CONOUT
+        pop     BC
+        pop     HL
+        inc     HL
+        djnz    xmit1K_rem
+
+WaitForReply:
+        ld      A,60            ; 60 Seconds timeout
+        call    GetCharTmo
+        jp      C,Failure
+
+        cp      CAN             ; Downloader wants to abort transfer?
+        jp      Z,Cancelled
+        cp      NAK             ; Downloader wants retransmit?
+        jp      Z,TransmitPacket
+        cp      ACK             ; Downloader approved and wants next pkt?
+        jp      Z,GotACK
+        jp      WaitForReply
+
+GotACK:
+        ld      HL,pktNo        ; Update the packet counters
+        inc     (HL)
+        ld      HL,pktNo1c
+        dec     (HL)
+
+        ld      A,(eofFlag)     ; Already hit EOF while reading last packet?
+        or      A
+        jp      NZ,Done
+
+        call    BuildPacket     ; Fetch the next packet
+        or      A
+        jp      NZ,Done
+        jp      TransmitPacket
+
+;
+; BuildPacket:
+; Reads up to 8 records (1024 bytes) if crcMode==1, or 1 record (128 bytes) if crcMode==0.
+; Sets (packet) to STX or SOH, computes fast table CRC-16 or checksum.
+; Returns A=0 if packet ready, A=1 if EOF (0 records read).
+;
+BuildPacket:
+        ld      A,(crcMode)
+        or      A
+        jr      Z,Read128Only
+
+        ; Try reading first 128-byte record into data
+        ld      DE,data
+        call    ReadOneRec
+        or      A
+        jr      Z,GotFirst1K
+        ld      A,1             ; 0 records read -> EOF
+        ret
+
+GotFirst1K:
+        ; Read up to 7 more records (records 1..7)
+        ld      HL,data+128
+        ld      B,7
+Read7Loop:
+        push    BC
+        push    HL
+        ex      DE,HL
+        call    ReadOneRec
+        pop     HL
+        pop     BC
+        or      A
+        jr      NZ,HitMidEOF    ; Hit EOF before filling 1024 bytes
+        ld      DE,128
+        add     HL,DE
+        djnz    Read7Loop
+
+        ; Full 1024-byte block read -> build STX packet (1029 bytes)
+        ld      A,STX
+        ld      (packet),A
+        call    CalcCRC16_1K
+        ld      (data+1024),A   ; CRC high byte
+        ld      A,E
+        ld      (data+1025),A   ; CRC low byte
+        xor     A
+        ret
+
+HitMidEOF:
+        ; Pad remaining bytes of the 1024-byte block with 1Ah (CP/M EOF)
+        ; HL points to first unread record, B = number of remaining 128B records (1..7)
+        ld      A,1
+        ld      (eofFlag),A
+PadLoop:
+        ld      C,128
+PadInner:
+        ld      (HL),1Ah
+        inc     HL
+        dec     C
+        jr      NZ,PadInner
+        djnz    PadLoop
+
+        ld      A,STX
+        ld      (packet),A
+        call    CalcCRC16_1K
+        ld      (data+1024),A   ; CRC high byte
+        ld      A,E
+        ld      (data+1025),A   ; CRC low byte
+        xor     A
+        ret
+
+Read128Only:
+        ld      DE,data
+        call    ReadOneRec
+        or      A
+        jr      Z,Got128
+        ld      A,1
+        ret
+
+Got128:
+        ld      A,SOH
+        ld      (packet),A
+        ld      HL,data
+        ld      B,128
+        xor     A
+csloop:
+        add     A,(HL)
+        inc     HL
+        djnz    csloop
+        ld      (data+128),A
+        xor     A
+        ret
+
+;
+; ReadOneRec: reads 128 bytes at DE. Returns A=0 if OK, non-zero if EOF.
+;
+ReadOneRec:
+        ld      C,PUTDMA
+        call    BDOS
+        ld      DE,DFCB
+        ld      C,READSEQ
+        jp      BDOS
+
+;
+; CalcCRC16_1K: fast table-driven XMODEM CRC-16 (poly 1021h, init 0000h) over 1024 bytes at 'data'.
+; Uses 4 x 256 djnz blocks. Returns CRC high byte in A (and D), CRC low byte in E.
+;
+CalcCRC16_1K:
+        ld      IX,data
+        ld      DE,0000h        ; DE = running CRC (D = high, E = low)
+        ld      C,4             ; 4 blocks of 256 bytes = 1024 bytes
+crcBlkLoop:
+        ld      B,0             ; 256 bytes per block
+crcFastLoop:
+        ld      A,(IX+0)
+        xor     D               ; idx = (crc >> 8) ^ byte
+        inc     IX
+
+        ld      L,A
+        ld      H,0
+        add     HL,HL           ; HL = idx * 2
+        push    DE
+        ld      DE,crcTab
+        add     HL,DE           ; HL = &crcTab[idx]
+        pop     DE
+
+        ld      A,(HL)          ; table high byte
+        xor     E               ; new D = (crc << 8) ^ tab_hi
+        ld      D,A
+        inc     HL
+        ld      E,(HL)          ; new E = tab_lo
+
+        djnz    crcFastLoop
+        dec     C
+        jr      NZ,crcBlkLoop
+        ld      A,D             ; Return CRC high byte in A, low byte in E
+        ret
+
+CloseFile:
+        ld      DE,DFCB         ; Close the file
+        ld      C,CLOSEFIL
+        jp      BDOS
+
+Done:
+DoneLoop:
+        ld      C,EOT           ; Tell receiver we're done
+        call    CONOUT
+        ld      A,1             ; Short timeout (~1s) for final ACK
+        call    GetCharTmo
+        jp      C,DoneExit
+        cp      ACK
+        jp      Z,DoneExit
+        ld      C,EOT           ; Tell receiver we're done again
+        call    CONOUT
+
+DoneExit:
+        ld      HL,msgSucces1   ; Print success message and filename
+        call    PrintString0
+        call    PrintFilename
+        ld      HL,msgSucces2
+        jp      Die
+
+FailOpenFile:
+        ld      HL,msgFailOpn
+        call    PrintString0
+        call    PrintFilename
+        ld      HL,msgCRLF
+        jp      Exit
+
+NoFileName:
+        ld      HL,msgNoFile
+        call    PrintString0    ; Prints message and exits
+        jp      Exit
+
+Failure:
+        ld      HL,msgFailure
+        jp      Die
+
+Cancelled:
+        ld      HL,msgCancel
+
+Die:
+        call    PrintString0    ; Prints message and exits from program
+        call    CloseFile
+Exit:
+        ld      DE,1            ; Disable RAW mode in telnet handler
+        call    SetTelnetRAW
+
+        ld      A,(crcMode)
+        or      A
+        ld      HL,msgMode1K
+        jr      NZ,PrtMode
+        ld      HL,msgMode128
+PrtMode:
+        call    PrintString0
+
+        ld      SP,(oldSP)
+        ret
+
+;
+; Waits for up to A seconds for a character.
+; Returns char in A, Carry clear. Timeout sets Carry.
+;
+GetCharTmo:
+        ld      B,A
+GCtmoa:
+        push    BC
+        ld      B,255
+GCtmob:
+        push    BC
+        ld      B,255
+GCtmoc:
+        push    BC
+        call    CONST
+        cp      00h             ; A char available?
+        jp      NZ,GotChar      ; Yes, get out of loop
+        ld      HL,(0)          ; Waste cycles
+        ld      HL,(0)
+        ld      HL,(0)
+        ld      HL,(0)
+        ld      HL,(0)
+        ld      HL,(0)
+        pop     BC
+        djnz    GCtmoc
+        pop     BC
+        djnz    GCtmob
+        pop     BC
+        djnz    GCtmoa
+        scf                     ; Set carry on timeout
+        ret
+
+GotChar:
+        pop     BC
+        pop     BC
+        pop     BC
+        call    CONIN
+        or      A               ; Clear Carry on success
+        ret
+
+;
+; Print message pointed to by HL until 0
+;
+PrintString0:
+        ld      A,(HL)
+        or      A               ; Check if zero
+        ret     Z
+        ld      C,A
+        call    CONOUT
+        inc     HL
+        jp      PrintString0
+
+;
+; Prints the 'B' bytes long string pointed to by HL, but no spaces
+;
+PrintNoSpaceB:
+        push    BC
+        ld      A,(HL)          ; Get character pointed to by HL
+        ld      C,A
+        cp      ' '             ; Don't print spaces
+        call    NZ,CONOUT
+        pop     BC
+        inc     HL              ; Advance to next character
+        djnz    PrintNoSpaceB   ; Loop until B=0
+        ret
+
+;
+; Print the filename from FCB
+;
+PrintFilename:
+        ld      A,(DFCB)        ; Print the drive
+        or      A               ; If Default drive, then...
+        jp      Z,PFnoDrive     ; ...don't print the drive name
+        add     A,'@'           ; The drives are numbered 1-16...
+        ld      C,A             ; ...so we need to offset to get A..P
+        call    CONOUT
+
+        ld      C,':'           ; Print colon after the drive name
+        call    CONOUT
+
+PFnoDrive:
+        ld      HL,DFCB+1       ; Start of filename in File Control Block
+        ld      B,8             ; First part is 8 characters
+        call    PrintNoSpaceB
+
+        ld      C,'.'           ; Print the dot between filename & extension
+        call    CONOUT
+
+        ld      B,3             ; Then print the extension
+        call    PrintNoSpaceB
+        ret
+
+;
+; BIOS functions (machine specific)
+;
+CONST:
+        ld      C,1             ; Port address
+        ld      A,83h           ; SYSFLAGS opcode
+        out     (C),A
+        dec     C
+        in      A,(C)
+        and     4               ; d2 SET if any character available
+        ret
+
+CONIN:
+        call    CONST           ; Wait until character ready available
+        jr      Z,CONIN         ; and return in A
+        inc     C
+        in      A,(C)           ; Read char from console
+        ret
+
+CONOUT:
+        ld      A,1             ; SERIAL TX opcode
+        out     (1),A
+        ld      A,C
+        out     (0),A           ; Transmit byte to console
+        ret
+
+SetTelnetRAW:
+        ld      BC,4301h        ; seltelnetsocket opcode
+        xor     A
+        out     (C),B           ; write seltelnetsocket opcode
+        dec     C
+        out     (C),A           ; selects the socket
+        inc     B               ; 0x44 = telnetflags
+        inc     C
+        out     (C),B           ; write telnetflags opcode
+        dec     C
+        out     (C),D           ; SET bit mask
+        out     (C),E           ; RESET bit mask
+        ret
+
+;
+; Precomputed XMODEM CRC-16 CCITT lookup table (256 entries, big-endian)
+;
+crcTab:
+        DB 00h,00h, 10h,21h, 20h,42h, 30h,63h, 40h,84h, 50h,0A5h, 60h,0C6h, 70h,0E7h
+        DB 81h,08h, 91h,29h, 0A1h,4Ah, 0B1h,6Bh, 0C1h,8Ch, 0D1h,0ADh, 0E1h,0CEh, 0F1h,0EFh
+        DB 12h,31h, 02h,10h, 32h,73h, 22h,52h, 52h,0B5h, 42h,94h, 72h,0F7h, 62h,0D6h
+        DB 93h,39h, 83h,18h, 0B3h,7Bh, 0A3h,5Ah, 0D3h,0BDh, 0C3h,9Ch, 0F3h,0FFh, 0E3h,0DEh
+        DB 24h,62h, 34h,43h, 04h,20h, 14h,01h, 64h,0E6h, 74h,0C7h, 44h,0A4h, 54h,85h
+        DB 0A5h,6Ah, 0B5h,4Bh, 85h,28h, 95h,09h, 0E5h,0EEh, 0F5h,0CFh, 0C5h,0ACh, 0D5h,8Dh
+        DB 36h,53h, 26h,72h, 16h,11h, 06h,30h, 76h,0D7h, 66h,0F6h, 56h,95h, 46h,0B4h
+        DB 0B7h,5Bh, 0A7h,7Ah, 97h,19h, 87h,38h, 0F7h,0DFh, 0E7h,0FEh, 0D7h,9Dh, 0C7h,0BCh
+        DB 48h,0C4h, 58h,0E5h, 68h,86h, 78h,0A7h, 08h,40h, 18h,61h, 28h,02h, 38h,23h
+        DB 0C9h,0CCh, 0D9h,0EDh, 0E9h,8Eh, 0F9h,0AFh, 89h,48h, 99h,69h, 0A9h,0Ah, 0B9h,2Bh
+        DB 5Ah,0F5h, 4Ah,0D4h, 7Ah,0B7h, 6Ah,96h, 1Ah,71h, 0Ah,50h, 3Ah,33h, 2Ah,12h
+        DB 0DBh,0FDh, 0CBh,0DCh, 0FBh,0BFh, 0EBh,9Eh, 9Bh,79h, 8Bh,58h, 0BBh,3Bh, 0ABh,1Ah
+        DB 6Ch,0A6h, 7Ch,87h, 4Ch,0E4h, 5Ch,0C5h, 2Ch,22h, 3Ch,03h, 0Ch,60h, 1Ch,41h
+        DB 0EDh,0AEh, 0FDh,8Fh, 0CDh,0ECh, 0DDh,0CDh, 0ADh,2Ah, 0BDh,0Bh, 8Dh,68h, 9Dh,49h
+        DB 7Eh,97h, 6Eh,0B6h, 5Eh,0D5h, 4Eh,0F4h, 3Eh,13h, 2Eh,32h, 1Eh,51h, 0Eh,70h
+        DB 0FFh,9Fh, 0EFh,0BEh, 0DFh,0DDh, 0CFh,0FCh, 0BFh,1Bh, 0AFh,3Ah, 9Fh,59h, 8Fh,78h
+        DB 91h,88h, 81h,0A9h, 0B1h,0CAh, 0A1h,0EBh, 0D1h,0Ch, 0C1h,2Dh, 0F1h,4Eh, 0E1h,6Fh
+        DB 10h,80h, 00h,0A1h, 30h,0C2h, 20h,0E3h, 50h,04h, 40h,25h, 70h,46h, 60h,67h
+        DB 83h,0B9h, 93h,98h, 0A3h,0FBh, 0B3h,0DAh, 0C3h,3Dh, 0D3h,1Ch, 0E3h,7Fh, 0F3h,5Eh
+        DB 02h,0B1h, 12h,90h, 22h,0F3h, 32h,0D2h, 42h,35h, 52h,14h, 62h,77h, 72h,56h
+        DB 0B5h,0EAh, 0A5h,0CBh, 95h,0A8h, 85h,89h, 0F5h,6Eh, 0E5h,4Fh, 0D5h,2Ch, 0C5h,0Dh
+        DB 34h,0E2h, 24h,0C3h, 14h,0A0h, 04h,81h, 74h,66h, 64h,47h, 54h,24h, 44h,05h
+        DB 0A7h,0DBh, 0B7h,0FAh, 87h,99h, 97h,0B8h, 0E7h,5Fh, 0F7h,7Eh, 0C7h,1Dh, 0D7h,3Ch
+        DB 26h,0D3h, 36h,0F2h, 06h,91h, 16h,0B0h, 66h,57h, 76h,76h, 46h,15h, 56h,34h
+        DB 0D9h,4Ch, 0C9h,6Dh, 0F9h,0Eh, 0E9h,2Fh, 99h,0C8h, 89h,0E9h, 0B9h,8Ah, 0A9h,0ABh
+        DB 58h,44h, 48h,65h, 78h,06h, 68h,27h, 18h,0C0h, 08h,0E1h, 38h,82h, 28h,0A3h
+        DB 0CBh,7Dh, 0DBh,5Ch, 0EBh,3Fh, 0FBh,1Eh, 8Bh,0F9h, 9Bh,0D8h, 0ABh,0BBh, 0BBh,9Ah
+        DB 4Ah,75h, 5Ah,54h, 6Ah,37h, 7Ah,16h, 0Ah,0F1h, 1Ah,0D0h, 2Ah,0B3h, 3Ah,92h
+        DB 0FDh,2Eh, 0EDh,0Fh, 0DDh,6Ch, 0CDh,4Dh, 0BDh,0AAh, 0ADh,8Bh, 9Dh,0E8h, 8Dh,0C9h
+        DB 7Ch,26h, 6Ch,07h, 5Ch,64h, 4Ch,45h, 3Ch,0A2h, 2Ch,83h, 1Ch,0E0h, 0Ch,0C1h
+        DB 0EFh,1Fh, 0FFh,3Eh, 0CFh,5Dh, 0DFh,7Ch, 0AFh,9Bh, 0BFh,0BAh, 8Fh,0D9h, 9Fh,0F8h
+        DB 6Eh,17h, 7Eh,36h, 4Eh,55h, 5Eh,74h, 2Eh,93h, 3Eh,0B2h, 0Eh,0D1h, 1Eh,0F0h
+
+;
+; Message strings
+;
+msgHeader:      DB      'CP/M XS - Fast Xmodem / Xmodem-1K Send v0.4',CR,LF,0
+msgFailure:     DB      CR,LF,'Transmission failed',CR,LF,0
+msgCancel:      DB      CR,LF,'Transmission cancelled',CR,LF,0
+msgSucces1:     DB      CR,LF,'File ',0
+msgSucces2:     DB      ' sent successfully',CR,LF,0
+msgFailOpn:     DB      'Failed opening file ',0
+msgNoFile:      DB      'Filename expected',CR,LF,0
+msgCRLF:        DB      CR,LF,0
+msgMode1K:      DB      'Protocol: XMODEM-1K (STX 1024B + CRC16)',CR,LF,0
+msgMode128:     DB      'Protocol: XMODEM-128 (SOH 128B + Checksum)',CR,LF,0
+
+;
+; Variables
+;
+oldSP:          DS      2       ; Original SP to be restored before exiting
+crcMode:        DS      1       ; 0 = 128B checksum, 1 = 1024B CRC-16
+eofFlag:        DS      1       ; 1 = EOF reached during current packet
+packet:         DS      1       ; SOH or STX
+pktNo:          DS      1       ; Current packet Number
+pktNo1c:        DS      1       ; Current packet Number 1-complemented
+data:           DS      1024    ; Data payload (up to 1024 bytes)
+crcbytes:       DS      2       ; CRC-16 (2 bytes) or checksum (1st byte)
+
+stack:          DS      256
+stackend:       EQU     $
+
+        END
+
