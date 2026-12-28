@@ -1,6 +1,6 @@
 /* ------------------------------------------------------------------------------
 
-S220718-R201226 - HW ref: A060126
+S220718-R261226 - HW ref: A060126
 
 Based on original Z80-MBC2 project version S220718-R290823 IOS
 
@@ -261,7 +261,7 @@ S071225-R211126   Serial prints and consolePrint strings moved to flash to reduc
 S071225-R211126   Changed petitFS to FatFS for future FTP r/w access to sd-card. Experimental sd-card SPI @10MHz. 512 bytes sd-card buffer
                   flash 53388, ram 10842 (1024 bytes DSERIAL_RX_BUFFER_SIZE)
 
-S071225-R281126   Working FTP server, active only when Z80 is IDLE (while system is in the main IOS menu) for remote sd-card disk_images and loaders management
+S071225-R281126   Working FTP server, active only when Z80 is IDLE (while system is in the main IOS menu) for remote sd-card disk_images / loaders management
                   flash 65186, ram 12716 (2048 bytes DSERIAL_RX_BUFFER_SIZE)
 
 S071225-R301126   Better handling of ESC sequences that might have caused problems in some parts of the menu (arrows keys)
@@ -275,6 +275,12 @@ S071225-R131226   New 0xCA opcode that returns the number of 16KB (32 sectors/51
 
 S071225-R201226   250K and 500K serial speed added; array moved to flash to save ram
                   flash 65710, ram 12678
+
+S071225-R261226   New networking capabilities: opcodes to OPEN / GET STATUS / READ from / WRITE to / CLOSE a TCP/UDP socket;
+                  New opcode for RTC setting;
+                  Fixed telnet software buffer overflow detection (allows reducing the size of software buffers);
+                  TELNET software buffers reduced to 1280 bytes RX / 512 bytes TX
+                  flash 68562, ram 10509
 
 
 Tempi pre-modifiche BUSACK controllo pin @8MHz:
@@ -305,7 +311,7 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 
 #define   HW_REV        "A060126"
 #define   IO_SUBS_BEGIN "S071225"
-#define   IO_SUBS_END   "R201226"
+#define   IO_SUBS_END   "R261226"
 
 // ------------------------------------------------------------------------------
 //
@@ -520,6 +526,7 @@ CICLO for n = 0 to 10000: next = 36,5 sec
 // ethernet
 #include "telnet.h"
 #include "ftp.h"
+#include "net_client.h"
 #include "w5500.h"
 // display
 #include "sh1106.h"
@@ -1294,7 +1301,11 @@ void sysMenu(uint8_t bootm)
   // Z80 PROGRAM LOAD
   // ----------------------------------------
 
-  if (eth_ok) FTP_stop();                                                     // stop SD network access before loading/running the Z80
+  if (eth_ok)
+  {
+    FTP_stop();                                                               // stop SD network access before loading/running the Z80
+    net_client_close();                                                       // cleans NET socket
+  }
 
   digitalWrite(WAIT_RES, HIGH);
 
@@ -1572,6 +1583,7 @@ void w5500_init(void)
   }
 
   telnet_regs_init();                                                         // set W5500 registers for telnet sockets
+  net_client_init();                                                          // set W5500 for net sockets
 
   if (inTheMenu == 1)
     FTP_init();                                                               // FTP may access the SD only while the Z80 is stopped
@@ -1771,6 +1783,11 @@ void loop()
       // Opcode 0x4B  SETWATCHDOG     2           // Set Z80 watchdog timeout and reset type (TRUE / INVERTED value)
       // Opcode 0x4C  SETFRAMPARAMS   3           // Set F-RAM address (16 bit) and datalen (8 bit) for next rd/wr operation
       // Opcode 0x4D  FRAMWRITE       n           // F-RAM data write
+      // Opcode 0x4E  NETOPEN         n           // open TCP client on Socket 6 ("host:port" null-terminated string)
+      // Opcode 0x4F  NETSETPARAMS    1           // set byte count (1..128) for next NETWRITE or NETREAD operation
+      // Opcode 0x50  NETWRITE        n           // write 'net_datalen' bytes to TCP client Socket 6
+      // Opcode 0x51  NETCLOSE        1           // close TCP client connection on Socket 6
+      // Opcode 0x52  SETDATETIME     6           // Set RTC date and time
       //
       //
       //
@@ -1803,6 +1820,8 @@ void loop()
       // Opcode 0xC8  FRAMGETPARAMS   1           // get F-RAM transferred bytes
       // Opcode 0xC9  FRAMREAD        n           // F-RAM data read
       // Opcode 0xCA  GETDISKTRKS     2           // get the number of tracks of the currently opened disk image file
+      // Opcode 0xCB  NETSTATUS       3           // get TCP client Socket 6 status (1 byte) and RX available bytes (2 bytes, LSB/MSB)
+      // Opcode 0xCC  NETREAD         n           // read 'net_datalen' bytes from TCP client Socket 6
       //
       // Opcode 0xFF  No operation    1
       //
@@ -2794,6 +2813,121 @@ void loop()
             }
           break;
 
+          case 0x4E:
+            // NETOPEN - open a TCP client connection on Socket 6 (resolving DNS via Socket 7 if needed):
+            //
+            //                I/O DATA 0:  D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                             D7 D6 D5 D4 D3 D2 D1 D0    First ASCII char of "host:port"
+            //
+            //                      |               |
+            //                      |               |                 <ASCII string "host:port">
+            //                      |               |
+            //
+            //                I/O DATA n:  0  0  0  0  0  0  0  0    Null terminator (0x00)
+            //
+            // NOTE 1: Maximum string length is 79 characters plus the null terminator (80 bytes total).
+            // NOTE 2: If ":port" is omitted, port 80 is assumed by default.
+            // NOTE 3: Poll NETSTATUS (0xCB) until the connection is established or fails.
+            //
+            if (ioData == 0x00 || ioByteCnt >= (NET_HOST_MAXLEN - 1))
+            {
+              net_host_buf[ioByteCnt] = '\0';
+              net_client_open(net_host_buf);
+              ioOpcode = 0xFF;
+            }
+            else
+            {
+              net_host_buf[ioByteCnt++] = (char)ioData;
+            }
+          break;
+
+          case 0x4F:
+            // NETSETPARAMS - set the data length (in bytes) for the next NETWRITE or NETREAD operation:
+            //
+            //                I/O DATA:    D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                             D7 D6 D5 D4 D3 D2 D1 D0    Transfer length (binary) [1..128]
+            //
+            // NOTE: Values greater than 128 are clamped to 128 (NET_XFER_BUFSIZE).
+            //
+            net_datalen = ioData;
+
+            if (net_datalen > NET_XFER_BUFSIZE)
+              net_datalen = NET_XFER_BUFSIZE;
+
+            ioOpcode = 0xFF;
+          break;
+
+          case 0x50:
+            // NETWRITE - write 'net_datalen' data bytes sequentially to TCP client Socket 6:
+            //
+            //                I/O DATA 0:  D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                             D7 D6 D5 D4 D3 D2 D1 D0    First Data byte
+            //
+            //                      |               |
+            //                      |               |                 <Data Bytes>
+            //                      |               |
+            //
+            //                I/O DATA n:  D7 D6 D5 D4 D3 D2 D1 D0    Last Data byte (net_datalen - 1)
+            //
+            // NOTE: Before calling NETWRITE, set the byte count using NETSETPARAMS (0x4F).
+            //
+            if (ioByteCnt < NET_XFER_BUFSIZE)
+              net_xfer_buf[ioByteCnt] = ioData;
+
+            ++ioByteCnt;
+
+            if (ioByteCnt >= net_datalen)
+            {
+              net_client_write(net_xfer_buf, net_datalen);
+              ioOpcode = 0xFF;
+            }
+          break;
+
+          case 0x51:
+            // NETCLOSE - disconnect and close the TCP client connection on Socket 6:
+            //
+            //                I/O DATA:    D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                              X  X  X  X  X  X  X  X    Dummy byte (any value triggers close)
+            //
+            net_client_close();
+            ioOpcode = 0xFF;
+          break;
+
+          case 0x52:
+            // SETDATETIME - write 6 data bytes to the RTC DS3231 (if present):
+            //
+            //                I/O DATA 0:  D7 D6 D5 D4 D3 D2 D1 D0    Seconds [0..59] (1st data byte)
+            //                I/O DATA 1:  D7 D6 D5 D4 D3 D2 D1 D0    Minutes [0..59]
+            //                I/O DATA 2:  D7 D6 D5 D4 D3 D2 D1 D0    Hours [0..23]
+            //                I/O DATA 3:  D7 D6 D5 D4 D3 D2 D1 D0    Day [1..31]
+            //                I/O DATA 4:  D7 D6 D5 D4 D3 D2 D1 D0    Month [1..12]
+            //                I/O DATA 5:  D7 D6 D5 D4 D3 D2 D1 D0    Year [0..99] (6th data byte)
+
+            if (rtcData.foundRTC)
+            {
+              switch (ioByteCnt)
+              {
+                case 0: rtcData.seconds = ioData; break;
+                case 1: rtcData.minutes = ioData; break;
+                case 2: rtcData.hours   = ioData; break;
+                case 3: rtcData.day     = ioData; break;
+                case 4: rtcData.month   = ioData; break;
+                case 5:
+                  rtcData.year = ioData;
+                  writeRTC(&rtcData);
+                  ioOpcode = 0xFF;
+                break;
+              }
+              ioByteCnt++;
+            }
+            else
+              ioOpcode = 0xFF;
+          break;
+
           default:
 //#if DEBUG > 0
             consolePrint_P("\r\n[PROTO] WR DATA (OUT0), 0x%02X with invalid opcode 0x%02X\r\n", ioData, ioOpcode);
@@ -2805,7 +2939,8 @@ void loop()
         if ((ioOpcode != 0x0A) && (ioOpcode != 0x0C) &&
             (ioOpcode != 0x41) && (ioOpcode != 0x42) && (ioOpcode != 0x44) &&
             (ioOpcode != 0x49) && (ioOpcode != 0x4A) && (ioOpcode != 0x4B) &&
-            (ioOpcode != 0x4C) && (ioOpcode != 0x4D))
+            (ioOpcode != 0x4C) && (ioOpcode != 0x4D) &&
+            (ioOpcode != 0x4E) && (ioOpcode != 0x50) && (ioOpcode != 0x52))
           ioOpcode = 0xFF;                                              // All done for the single byte Opcodes. 
                                                                         //  Set ioOpcode = "No operation"
       }
@@ -2876,7 +3011,7 @@ void loop()
         else if ((telnet_sessions[0].rx_head != telnet_sessions[0].rx_tail) && (telnet_sessions[0].telnet_flags & TFLAG_CON_BRIDGE))
         {
           ioData = telnet_sessions[0].rx_buf[telnet_sessions[0].rx_tail];
-          telnet_sessions[0].rx_tail = (telnet_sessions[0].rx_tail + 1) % TELNET_BUF_SIZE;
+          telnet_sessions[0].rx_tail = (telnet_sessions[0].rx_tail + 1) % TELNET_RX_BUF_SIZE;
           LastRxIsEmpty = 0;
         }
         else LastRxIsEmpty = 1;                                         // Set the "Last Rx char was empty" flag
@@ -3308,7 +3443,7 @@ void loop()
             if (telnet_sessions[0].rx_head != telnet_sessions[0].rx_tail && !(telnet_sessions[0].telnet_flags & TFLAG_CON_BRIDGE))
             {
               ioData = telnet_sessions[0].rx_buf[telnet_sessions[0].rx_tail];
-              telnet_sessions[0].rx_tail = (telnet_sessions[0].rx_tail + 1) % TELNET_BUF_SIZE;
+              telnet_sessions[0].rx_tail = (telnet_sessions[0].rx_tail + 1) % TELNET_RX_BUF_SIZE;
             }
 #endif
           break;
@@ -3327,7 +3462,7 @@ void loop()
             if (telnet_sessions[1].rx_head != telnet_sessions[1].rx_tail)
             {
               ioData = telnet_sessions[1].rx_buf[telnet_sessions[1].rx_tail];
-              telnet_sessions[1].rx_tail = (telnet_sessions[1].rx_tail + 1) % TELNET_BUF_SIZE;
+              telnet_sessions[1].rx_tail = (telnet_sessions[1].rx_tail + 1) % TELNET_RX_BUF_SIZE;
 
               if (telnet_sessions[1].telnet_flags & TFLAG_CON_BRIDGE)   // if bridge active on socket 1, data is also forwarded to:
               {
@@ -3344,10 +3479,20 @@ void loop()
 // 0xC6 RESERVED for SOCKET 3
 
           case  0xC7:
-            // ETH_REMOTE_IP - read 4 data bytes from the REMOTE IP register + 1 byte proxy state of currently selected socket
+            // ETH REMOTE IP - read 4 data bytes from the REMOTE IP register + 1 byte proxy status bitmap
+            //                 of currently selected socket (see SELTELNETSOCKET):
             //
-            //                Bytes 0 - 3 = IP address of connected client
-            //                Byte 4      = proxy state: 0 = IP is not proxied; 1 = parsing proxy string in progress (invalid data in IP field); 2 = IP is proxied
+            //                I/O DATA:    D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                I/O DATA 0   D7 D6 D5 D4 D3 D2 D1 D0    IP address byte 1 (1st data byte)
+            //                I/O DATA 1   D7 D6 D5 D4 D3 D2 D1 D0    IP address byte 2
+            //                I/O DATA 2   D7 D6 D5 D4 D3 D2 D1 D0    IP address byte 3
+            //                I/O DATA 3   D7 D6 D5 D4 D3 D2 D1 D0    IP address byte 4
+            //                I/O DATA 4    X  X  X  X  X  X  0  0    IP is not proxied (5th data byte)
+            //                              X  X  X  X  X  X  0  1    Parsing proxy string in progress (IP not valid)
+            //                              X  X  X  X  X  X  1  0    IP is proxied
+            //
+            // NOTE: Before calling this Opcode, select the target socket using SELTELNETSOCKET (0x43).
             //
             if (ioByteCnt < 4)
               ioData = telnet_sessions[telnetSocketSel].remoteIP[ioByteCnt];
@@ -3361,7 +3506,7 @@ void loop()
           break;
 
           case  0xC8:
-            // FRAMGETPARAMS - reads the number of transferred bytes
+            // FRAMGETPARAMS - reads the number of F-RAM transferred bytes
             //
               ioData = fRam_transferred;
           break;
@@ -3411,6 +3556,66 @@ void loop()
             }
           break;
 
+          case 0xCB:
+            // NETSTATUS - read TCP client Socket 6 connection status and RX available bytes (3 bytes):
+            //
+            //                I/O DATA:    D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                I/O DATA 0    0  0  0  0  0  0  0  0    Connecting (SOCK_SYNSENT / SOCK_INIT)
+            //                              0  0  0  0  0  0  0  1    Connected (SOCK_ESTABLISHED)
+            //                              0  0  0  0  0  0  1  0    Close wait (remote closed, RX data unread)
+            //                              0  0  0  0  0  0  1  1    Closed / EOF (no RX data left)
+            //                              1  1  1  1  1  1  1  1    Error / DNS or connect failed (0xFF)
+            //                I/O DATA 1   D7 D6 D5 D4 D3 D2 D1 D0    RX available bytes LSB (2nd data byte)
+            //                I/O DATA 2   D7 D6 D5 D4 D3 D2 D1 D0    RX available bytes MSB (3rd data byte)
+            //
+            if (ioByteCnt == 0)
+            {
+              uint16_t rx_avail = 0;
+              net_status_cache[0] = net_client_get_status(&rx_avail);
+              net_status_cache[1] = lowByte(rx_avail);
+              net_status_cache[2] = highByte(rx_avail);
+            }
+
+            ioData = net_status_cache[ioByteCnt++];
+
+            if (ioByteCnt >= 3)
+              ioOpcode = 0xFF;
+          break;
+
+          case 0xCC:
+            // NETREAD - read 'net_datalen' data bytes sequentially from TCP client Socket 6:
+            //
+            //                I/O DATA 0:  D7 D6 D5 D4 D3 D2 D1 D0
+            //                            ---------------------------------------------------------
+            //                             D7 D6 D5 D4 D3 D2 D1 D0    First Data byte
+            //
+            //                      |               |
+            //                      |               |                 <Data Bytes>
+            //                      |               |
+            //
+            //                I/O DATA n:  D7 D6 D5 D4 D3 D2 D1 D0    Last Data byte (net_datalen - 1)
+            //
+            // NOTE: Before calling NETREAD, check available bytes via NETSTATUS (0xCB) and set the
+            //       exact count (<= 128) using NETSETPARAMS (0x4F).
+            //
+            if (ioByteCnt == 0)
+            {
+              if (net_datalen > NET_XFER_BUFSIZE)
+                net_datalen = NET_XFER_BUFSIZE;
+
+              net_client_read(net_xfer_buf, net_datalen);
+            }
+
+            if (ioByteCnt < NET_XFER_BUFSIZE)
+              ioData = net_xfer_buf[ioByteCnt];
+
+            ++ioByteCnt;
+
+            if (ioByteCnt >= net_datalen)
+              ioOpcode = 0xFF;
+          break;
+
           default:
 //#if DEBUG > 0
             SERIAL_PRINTF("\r\n[PROTO] RD DATA (IN0) with invalid opcode 0x%02X, \r\n", ioOpcode);
@@ -3418,7 +3623,8 @@ void loop()
             ioOpcode = 0xFF;
           break;
         }
-        if ((ioOpcode != 0x84) && (ioOpcode != 0x86) && (ioOpcode != 0xC7) && (ioOpcode != 0xC9) && (ioOpcode != 0xCA))
+        if ((ioOpcode != 0x84) && (ioOpcode != 0x86) && (ioOpcode != 0xC7) && (ioOpcode != 0xC9) && (ioOpcode != 0xCA) &&
+            (ioOpcode != 0xCB) && (ioOpcode != 0xCC))
           ioOpcode = 0xFF;                                                                                          // All done for the single byte Opcodes. 
                                                                                                                     //  Set ioOpcode = "No operation"
       }
@@ -3735,7 +3941,7 @@ void loop()
     for (uint8_t i = 0; i < MAX_TELNET_SESSIONS; ++i)
     {
       if (telnetClientConnected(i))
-        fifoAvail += (telnet_sessions[i].tx_head - telnet_sessions[i].tx_tail + TELNET_BUF_SIZE) % TELNET_BUF_SIZE;
+        fifoAvail += (telnet_sessions[i].tx_head - telnet_sessions[i].tx_tail + TELNET_TX_BUF_SIZE) % TELNET_TX_BUF_SIZE;
     }
     if (ethTick != 0 || fifoAvail > 100)
     {
@@ -3892,7 +4098,7 @@ byte WaitAndBlink(baudRecCheck baudRecSwitch)
   else if (telnet_sessions[0].telnet_flags & TFLAG_CON_BRIDGE)
   {
     keypressed = telnet_sessions[0].rx_buf[telnet_sessions[0].rx_tail];
-    telnet_sessions[0].rx_tail = (telnet_sessions[0].rx_tail + 1) % TELNET_BUF_SIZE;
+    telnet_sessions[0].rx_tail = (telnet_sessions[0].rx_tail + 1) % TELNET_RX_BUF_SIZE;
   }
   return(keypressed);
 }

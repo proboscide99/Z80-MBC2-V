@@ -7,10 +7,10 @@
 // ---------------------------------------------------------
 //  DEFINES
 // ---------------------------------------------------------
-#define MAX_TELNET_SESSIONS  2            // Max simultaneous Telnet sessions (socket indices 0..N-1). Maximum is 4.
-                                          // If modified, check if 'TELNET_W5500_BUF_SIZE','TELNET_TXBUF_MASK' and 'TELNET_RXBUF_MASK'
-                                          // needs to be reduced to 2K.
-                                          // Also see and update notes in w5500.h at *** BUFFER SIZES ***
+#define MAX_TELNET_SESSIONS  2                      // Max simultaneous Telnet sessions (socket indices 0..N-1). Maximum is 4.
+                                                    // If modified, check if 'TELNET_W5500_BUF_SIZE','TELNET_TXBUF_MASK' and 'TELNET_RXBUF_MASK'
+                                                    // needs to be reduced to 2K.
+                                                    // Also see and update notes in w5500.h at *** BUFFER SIZES ***
 
 #define TELNET_SPECIAL_CMDS   "\r\nCommands available with Z80 in RUN state\r\n" \
                                 "(\"E\" and \"R\" always enabled):\r\n\r\n" \
@@ -21,8 +21,9 @@
                                 "[pwd]E  Ethernet Reinit\r\n" \
                                 "[pwd]R  Board Hard Reset\r\n\r\n"
 
-#define TELNET_BUF_SIZE         1536                            // software FIFO size
-#define ZOMBIE_TIMEOUT          2400000UL                       // 40 minutes base timeout
+#define TELNET_TX_BUF_SIZE      512                 // software FIFO size for TX buffer
+#define TELNET_RX_BUF_SIZE      1280                // software FIFO size for RX buffer (enough for an incoming XMODEM-1K packet)
+#define ZOMBIE_TIMEOUT          2400000UL           // 40 minutes base timeout
 
 #define PROXYIPBUF_LEN          15
 
@@ -76,11 +77,11 @@ typedef struct {
     uint32_t  timeout_val;
 
     // FIFO RX/TX
-    uint8_t   rx_buf[TELNET_BUF_SIZE];
+    uint8_t   rx_buf[TELNET_RX_BUF_SIZE];
     uint16_t  rx_head;
     uint16_t  rx_tail;
 
-    uint8_t   tx_buf[TELNET_BUF_SIZE];
+    uint8_t   tx_buf[TELNET_TX_BUF_SIZE];
     uint16_t  tx_head;
     uint16_t  tx_tail;
 

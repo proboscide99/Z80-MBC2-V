@@ -528,9 +528,12 @@ void telnet_handler(void)
           pushok = telnet_rx_push(s, b);
         }
 
-        rd++;
-        wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);
-        wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+        if (pushok)                                                             // avanzamento puntatori vincolato a 'pushok' TRUE:
+        {                                                                       // se il byte doveva essere scartato, il flag e' TRUE per default e quindi verra' scartato;
+          rd++;                                                                 // se invece abbiamo appena chiamato 'telnet_rx_push()' per salvarlo, il flag e' TRUE solo
+          wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);                               // se nel buffer c'era posto.
+          wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);                               // In caso contrario, il puntatore rimane intonso e il byte verra' riletto al prossimo giro
+        }                                                                       // con il buffer che sara' (si spera) in grado di accoglierlo.
         continue;
       }
 /*
@@ -542,10 +545,13 @@ void telnet_handler(void)
 
         pushok = telnet_rx_push(s, b);
 
-        rd++;
-        wizWrite(Sn_RX_RD,   S_REG(s->sn), rd >> 8);
-        wizWrite(Sn_RX_RD+1, S_REG(s->sn), rd & 0xFF);
-        wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+        if (pushok)
+        {
+          rd++;
+          wizWrite(Sn_RX_RD,   S_REG(s->sn), rd >> 8);
+          wizWrite(Sn_RX_RD+1, S_REG(s->sn), rd & 0xFF);
+          wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+        }
         continue;
       }
 */
@@ -656,9 +662,12 @@ void telnet_handler(void)
         s->telnet_flags |= TFLAG_LAST_CR;
         pushok = telnet_rx_push(s, 0x0D);
 
-        rd++;
-        wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);
-        wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+        if (pushok)
+        {
+          rd++;
+          wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);
+          wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+        }
         continue;
       }
 
@@ -736,9 +745,12 @@ void telnet_handler(void)
       if (s->telnet_cmd_state == 0 || (s->telnet_flags & TFLAG_CON_BRIDGE))     // don't push characters to fifo if special command in progress
         pushok = telnet_rx_push(s, b);                                          // with bridging not (yet) active
 
-      rd++;
-      wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);
-      wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+      if (pushok)
+      {
+        rd++;
+        wizWrite16(Sn_RX_RD, S_REG(s->sn), rd);
+        wizWrite(Sn_CR, S_REG(s->sn), CR_RECV);
+      }
     }
     if (safety == 0)
       SERIAL_PRINTF("Safety counter RX loop Exit socket %u\r\n", s->sn);
@@ -849,7 +861,7 @@ bool telnetClientConnected(uint8_t idx)
 // ---------------------------------------------------------
 static bool telnet_rx_push(TelnetSession *s, uint8_t b)
 {
-  uint16_t next = (s->rx_head + 1) % TELNET_BUF_SIZE;
+  uint16_t next = (s->rx_head + 1) % TELNET_RX_BUF_SIZE;
 
   if (next != s->rx_tail)
   {
@@ -881,11 +893,34 @@ void telnet_tx_push(uint8_t idx, uint8_t b)
     return;
   }
 
-  uint16_t next = (telnet_sessions[idx].tx_head + 1) % TELNET_BUF_SIZE;
+  uint16_t next = (telnet_sessions[idx].tx_head + 1) % TELNET_TX_BUF_SIZE;
 
-  // Se il buffer è pieno, avanza anche la tail
+  // Se il buffer e' pieno e siamo in RAW mode, dobbiamo flusharlo sul wiznet altrimenti il trasferimento binario andra' in errore.
+  //
+  // NOTA: questa condizione si e' verificata solo togliendo il controllo di flush immediato con > 100 bytes nel buffer, spostando
+  // il tick ethernet su 100ms invece di 10ms, impostando buffer a 512 bytes e trasmettendo XMODEM 1K. Vale a dire che e' estremamente
+  // improbabile che questa protezione scatti in condizioni normali (tick 10ms e flush con > 100 bytes) anche se il buffer e' 512 bytes.
+  // Dalle prove effettuate, il trasferimento 1K andava sempre a buon fine anche senza questa protezione e con buffer a 512 bytes.
+  if (next == telnet_sessions[idx].tx_tail && (telnet_sessions[idx].telnet_flags & TFLAG_RAW_MODE))
+  {
+    if (w5500_spi_bus_available() && telnetClientConnected(idx))
+    {
+      TelnetSession *s = &telnet_sessions[idx];
+
+      uint32_t t0 = millis();
+      while (next == s->tx_tail && (millis() - t0) < 2000)
+      {
+//        Serial.println("\nPopping!\n");
+        telnet_tx_pop(s);
+      }
+    }
+    else
+      SERIAL_PRINTF("[TELNET] tx_buf FULL on socket %u but flush not possible!\r\n", idx);
+  }
+
+  // Se il buffer e' (ancora) pieno, avanza anche la tail (e scarta il byte piu' vecchio come nella versione precedente): ok in modalita' testo)
   if (next == telnet_sessions[idx].tx_tail)
-    telnet_sessions[idx].tx_tail = (telnet_sessions[idx].tx_tail + 1) % TELNET_BUF_SIZE;
+    telnet_sessions[idx].tx_tail = (telnet_sessions[idx].tx_tail + 1) % TELNET_TX_BUF_SIZE;
 
   telnet_sessions[idx].tx_buf[telnet_sessions[idx].tx_head] = b;
   telnet_sessions[idx].tx_head = next;
@@ -925,7 +960,7 @@ static void telnet_tx_pop(TelnetSession *s)
       if (b == 0xFF && s->is_telnet)                                            // if it is a true telnet client and databyte is 0xFF,
         chunk[count++] = 0xFF;                                                  // adds one more 0xFF byte (IAC escape)
 
-      nextTail = (nextTail + 1) % TELNET_BUF_SIZE;
+      nextTail = (nextTail + 1) % TELNET_TX_BUF_SIZE;
     }
 
     if (count == 0)

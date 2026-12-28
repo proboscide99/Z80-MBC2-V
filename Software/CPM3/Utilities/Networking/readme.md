@@ -22,7 +22,7 @@ Following a **FujiNet-inspired offload model**, the Z80 CPU delegates socket man
 | **`NWTHR.COM`** | Plain-text weather forecast client via `wttr.in` | `NWTHR MODENA` |
 | **`NIRC.COM`** | Interactive IRC client (port `6667`) with automatic `PING`/`PONG` handling | `NIRC irc.libera.chat z80mbc2` |
 
-## Building with HI-TECH C v3.09 on CP/M)
+## Building with HI-TECH C v3.09 on CP/M
 
 The library files and example programs should be located on the same drive (any drive).  
 

@@ -242,8 +242,7 @@ uint8_t w5500_disconnect_socket(uint8_t sn, uint16_t command_timeout_ms,
   return result;
 }
 
-int8_t w5500_tcp_listen(uint8_t sn, uint16_t port, uint8_t keepalive,
-                        uint16_t timeout_ms)
+int8_t w5500_tcp_listen(uint8_t sn, uint16_t port, uint8_t keepalive, uint16_t timeout_ms)
 {
   if (!w5500_close_socket(sn, timeout_ms))
     return -1;
@@ -264,8 +263,35 @@ int8_t w5500_tcp_listen(uint8_t sn, uint16_t port, uint8_t keepalive,
   return w5500_socket_state(sn) == SOCK_LISTEN ? 0 : -3;
 }
 
+int8_t w5500_tcp_connect(uint8_t sn, uint16_t local_port, const uint8_t dest_ip[4], uint16_t dest_port, uint16_t timeout_ms)
+{
+  if (!w5500_close_socket(sn, timeout_ms))
+    return -1;
+
+  wizWrite(Sn_MR, S_REG(sn), MR_TCP);
+  wizWrite16(Sn_PORT, S_REG(sn), local_port);
+  wizWrite(Sn_CR, S_REG(sn), CR_OPEN);
+  if (!w5500_wait_command(sn, timeout_ms))
+    return -1;
+  if (w5500_socket_state(sn) != SOCK_INIT)
+    return -2;
+
+  wizBurstWrite(Sn_DIPR, S_REG(sn), dest_ip, 4);
+  wizWrite16(Sn_DIPR + 4, S_REG(sn), dest_port); // Sn_DPORT (0x0010)
+
+  wizWrite(Sn_CR, S_REG(sn), CR_CONNECT);
+  if (!w5500_wait_command(sn, timeout_ms))
+    return -1;
+
+  return 0;
+}
+
 // ---------------------------------------------------------
 // RETURNS TRUE IF SPI BUS IS NOT BUSY ON SD-CARD
+//
+// This check was mandatory with petitFS because a transfer
+// could have been broken down into multiple small accesses
+// with CS kept active between them.
 // ---------------------------------------------------------
 bool w5500_spi_bus_available(void)
 {

@@ -7,7 +7,7 @@
 //
 // W5500 RX and TX RAM are each limited to 16KB total.
 // Current layout:
-// Telnet sockets 0..1: 4KB each; FTP sockets 4..5: 2KB each (12KB used).
+// Telnet sockets 0..1: 4KB each; FTP sockets 4..5: 2KB each; NET socket 6..7: 2KB each; (16KB used).
 
 #define NETCFG_MAGIC            42
 #define NETCFG_PWDLEN           20
@@ -125,6 +125,7 @@
 // ---------------------------------------------------------
 #define CR_OPEN             0x01
 #define CR_LISTEN           0x02
+#define CR_CONNECT          0x04
 #define CR_DISCON           0x08
 #define CR_CLOSE            0x10
 #define CR_SEND             0x20
@@ -134,6 +135,7 @@
 // Socket Mode Register values (Sn_MR)
 // ---------------------------------------------------------
 #define MR_TCP              0x01
+#define MR_UDP              0x02
 
 // ---------------------------------------------------------
 // STRUCTURES
@@ -177,12 +179,11 @@ bool w5500_close_socket(uint8_t sn, uint16_t timeout_ms);
 #define W5500_DISCON_CMD_TIMEOUT    0x01
 #define W5500_DISCON_STATE_TIMEOUT  0x02
 #define W5500_CLOSE_CMD_TIMEOUT     0x04
-uint8_t w5500_disconnect_socket(uint8_t sn, uint16_t command_timeout_ms,
-                                uint16_t wait_closed_ms);
+uint8_t w5500_disconnect_socket(uint8_t sn, uint16_t command_timeout_ms, uint16_t wait_closed_ms);
 // Returns 0 on success, -1 on command timeout, -2 if OPEN did not reach
 // SOCK_INIT, or -3 if LISTEN did not reach SOCK_LISTEN.
-int8_t w5500_tcp_listen(uint8_t sn, uint16_t port, uint8_t keepalive,
-                        uint16_t timeout_ms);
+int8_t w5500_tcp_listen(uint8_t, uint16_t, uint8_t, uint16_t);
+int8_t w5500_tcp_connect(uint8_t, uint16_t, const uint8_t [], uint16_t, uint16_t);
 // False while the SD card is selected on the shared SPI bus.
 bool w5500_spi_bus_available(void);
 
