@@ -1,6 +1,6 @@
 # NETUTILS — TCP/IP & Internet Utilities for Z80-MBC2-V (CP/M)
 
-A standalone suite of native CP/M networking tools written in K&R C for **HI-TECH C v3.09**, built on top of the **Z80-MBC2-V IOS Network Extension**
+A standalone suite of native CP/M networking tools written in K&R C for **HI-TECH C v3.09**, built on top of the Z80-MBC2-V IOS Network Extension.
 
 ## Architecture
 
@@ -25,8 +25,10 @@ Following a **FujiNet-inspired offload model**, the Z80 CPU delegates socket man
 Compile the shared network library once:
 ```text
 SUBMIT MKLIB
+```
 
 Compile utilities:
 ```text
 SUBMIT BUILD [utility filename]
+```
 
