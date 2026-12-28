@@ -1,12 +1,18 @@
 
-;*****************************************************************************
+;*********************************************************************************
 ; XR - Xmodem Receive for Z80 CP/M 2.2 using CON:
 ; (c) 2017 Mats Engstrom, SmallRoomLabs - MIT License
 ;
 ; V1.00  04/01/2026  Versione iniziale
 ; V1.10  08/01/2026  Cleanup; timings MBC2; retry bad checksum
 ; V1.11  09/01/2026  Log silenzioso, fix logger, IF DEBUG, duplicati+diagnostica
-;*****************************************************************************
+; V2.00  31/01/2026  1K-CRC mode added
+; V2.10  04/02/2026  -T parameter added for communication over telnet socket 1
+; V2.20  11/03/2026  Enhanced debug, random cleanup and minor bugfixes
+; V2.30  25/12/2026  Tabled CRC-16 to enhance speed
+; V2.40  25/12/2026  Faster I/O to enhance speed
+; V2.50  26/12/2026  Faster character reception
+;*********************************************************************************
 
 ; ===== Switch di compilazione =====
 CRC_16              equ     1                           ; 0 = checksum; 1 = CRC-16
