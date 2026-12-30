@@ -1,7 +1,7 @@
 ;*****************************************************************************
 ; XS - High-Speed Xmodem / Xmodem-1K Send for Z80 CP/M 2.2 using CON:
 ; Based on XS by Mats Engstrom, SmallRoomLabs (MIT License)
-; Extended with 1024-byte STX packets, table-driven CRC-16, and fast djnz loops
+; Extended with 1024-byte STX packets, 128-byte SOH tail, and table CRC-16
 ;*****************************************************************************
 ;
 ;    Common entry points and locations
@@ -66,6 +66,8 @@ CRCCHR:     EQU     'C'         ; 'C' = Request CRC / 1K mode
         xor     A
         ld      (crcMode),A     ; Default: checksum until 'C' received
         ld      (eofFlag),A
+        ld      (remRecs),A
+        ld      (remIdx),A
 
 ;
 ; Wait for initial 'C' (CRC/1K) or NAK (Checksum 128B) from receiver
@@ -93,12 +95,16 @@ StartChk:
 
 TransmitPacket:
         ld      HL,packet
+        ld      A,(packet)
+        cp      STX
+        jr      Z,Xmit1K
+
+        ; --- Fast 128B path (132B with checksum or 133B with CRC-16) ---
+        ld      B,132
         ld      A,(crcMode)
         or      A
-        jr      NZ,Xmit1K
-
-        ; --- Fast 128B path (single djnz loop, zero 16-bit overhead) ---
-        ld      B,132
+        jr      Z,xmit128
+        inc     B               ; 133 bytes when CRC-16 is active
 xmit128:
         ld      C,(HL)
         push    HL
@@ -171,13 +177,19 @@ GotACK:
 ;
 ; BuildPacket:
 ; Reads up to 8 records (1024 bytes) if crcMode==1, or 1 record (128 bytes) if crcMode==0.
-; Sets (packet) to STX or SOH, computes fast table CRC-16 or checksum.
+; If fewer than 8 records remain at EOF in crcMode==1, saves them in tailBuf and sends
+; them one by one as exact 128B SOH+CRC16 packets without overwriting subsequent records.
 ; Returns A=0 if packet ready, A=1 if EOF (0 records read).
 ;
 BuildPacket:
         ld      A,(crcMode)
         or      A
-        jr      Z,Read128Only
+        jp      Z,Read128Only
+
+        ; Check if we are draining trailing 128B records from tailBuf
+        ld      A,(remRecs)
+        or      A
+        jr      NZ,SendTail128
 
         ; Try reading first 128-byte record into data
         ld      DE,data
@@ -207,7 +219,8 @@ Read7Loop:
         ; Full 1024-byte block read -> build STX packet (1029 bytes)
         ld      A,STX
         ld      (packet),A
-        call    CalcCRC16_1K
+        ld      C,8             ; 8 * 128 = 1024 bytes
+        call    CalcCRC16
         ld      (data+1024),A   ; CRC high byte
         ld      A,E
         ld      (data+1025),A   ; CRC low byte
@@ -215,25 +228,49 @@ Read7Loop:
         ret
 
 HitMidEOF:
-        ; Pad remaining bytes of the 1024-byte block with 1Ah (CP/M EOF)
-        ; HL points to first unread record, B = number of remaining 128B records (1..7)
-        ld      A,1
-        ld      (eofFlag),A
-PadLoop:
-        ld      C,128
-PadInner:
-        ld      (HL),1Ah
-        inc     HL
-        dec     C
-        jr      NZ,PadInner
-        djnz    PadLoop
+        ; B = remaining unread slots (1..7), so (8 - B) records were read into data[0..]
+        ld      A,8
+        sub     B
+        ld      (remRecs),A
+        xor     A
+        ld      (remIdx),A
 
-        ld      A,STX
+        ; Save all partial records into tailBuf so data+128 CRC bytes never overwrite them
+        ld      HL,data
+        ld      DE,tailBuf
+        ld      BC,896          ; Max 7 * 128 bytes
+        ldir
+
+SendTail128:
+        ; Copy record (remIdx) from tailBuf + (remIdx * 128) into data[0..127]
+        ld      A,(remIdx)
+        srl     A               ; H = remIdx >> 1, Carry = remIdx & 1
+        ld      H,A
+        ld      A,0
+        rra                     ; L = (remIdx & 1) << 7  (00h or 80h)
+        ld      L,A
+        ld      DE,tailBuf
+        add     HL,DE           ; HL = source record in tailBuf
+        ld      DE,data         ; DE = packet payload buffer
+        ld      BC,128
+        ldir
+
+        ld      A,SOH
         ld      (packet),A
-        call    CalcCRC16_1K
-        ld      (data+1024),A   ; CRC high byte
+        ld      C,1             ; 1 * 128 = 128 bytes
+        call    CalcCRC16
+        ld      (data+128),A    ; Safe: tailBuf holds remaining records
         ld      A,E
-        ld      (data+1025),A   ; CRC low byte
+        ld      (data+129),A
+
+        ld      HL,remIdx
+        inc     (HL)
+        ld      A,(remRecs)
+        cp      (HL)
+        jr      NZ,MoreTail
+        ld      A,1
+        ld      (eofFlag),A     ; This was the very last 128B record
+MoreTail:
         xor     A
         ret
 
@@ -270,15 +307,15 @@ ReadOneRec:
         jp      BDOS
 
 ;
-; CalcCRC16_1K: fast table-driven XMODEM CRC-16 (poly 1021h, init 0000h) over 1024 bytes at 'data'.
-; Uses 4 x 256 djnz blocks. Returns CRC high byte in A (and D), CRC low byte in E.
+; CalcCRC16: unified table-driven XMODEM CRC-16 (poly 1021h, init 0000h) at 'data'.
+; Input:  C = number of 128-byte blocks (8 for 1024B, 1 for 128B).
+; Output: A = CRC high byte (also D), E = CRC low byte.
 ;
-CalcCRC16_1K:
+CalcCRC16:
         ld      IX,data
         ld      DE,0000h        ; DE = running CRC (D = high, E = low)
-        ld      C,4             ; 4 blocks of 256 bytes = 1024 bytes
 crcBlkLoop:
-        ld      B,0             ; 256 bytes per block
+        ld      B,128           ; 128 bytes per block
 crcFastLoop:
         ld      A,(IX+0)
         xor     D               ; idx = (crc >> 8) ^ byte
@@ -537,7 +574,7 @@ crcTab:
 ;
 ; Message strings
 ;
-msgHeader:      DB      'CP/M XS - Fast Xmodem / Xmodem-1K Send v0.4',CR,LF,0
+msgHeader:      DB      'CP/M XS - Fast Xmodem / Xmodem-1K Send v0.5',CR,LF,0
 msgFailure:     DB      CR,LF,'Transmission failed',CR,LF,0
 msgCancel:      DB      CR,LF,'Transmission cancelled',CR,LF,0
 msgSucces1:     DB      CR,LF,'File ',0
@@ -545,7 +582,7 @@ msgSucces2:     DB      ' sent successfully',CR,LF,0
 msgFailOpn:     DB      'Failed opening file ',0
 msgNoFile:      DB      'Filename expected',CR,LF,0
 msgCRLF:        DB      CR,LF,0
-msgMode1K:      DB      'Protocol: XMODEM-1K (STX 1024B + CRC16)',CR,LF,0
+msgMode1K:      DB      'Protocol: XMODEM-1K (STX 1024B + SOH 128B tail + CRC16)',CR,LF,0
 msgMode128:     DB      'Protocol: XMODEM-128 (SOH 128B + Checksum)',CR,LF,0
 
 ;
@@ -554,11 +591,14 @@ msgMode128:     DB      'Protocol: XMODEM-128 (SOH 128B + Checksum)',CR,LF,0
 oldSP:          DS      2       ; Original SP to be restored before exiting
 crcMode:        DS      1       ; 0 = 128B checksum, 1 = 1024B CRC-16
 eofFlag:        DS      1       ; 1 = EOF reached during current packet
+remRecs:        DS      1       ; Trailing 128B records count (1..7) at EOF
+remIdx:         DS      1       ; Current trailing 128B record index
 packet:         DS      1       ; SOH or STX
 pktNo:          DS      1       ; Current packet Number
 pktNo1c:        DS      1       ; Current packet Number 1-complemented
 data:           DS      1024    ; Data payload (up to 1024 bytes)
 crcbytes:       DS      2       ; CRC-16 (2 bytes) or checksum (1st byte)
+tailBuf:        DS      896     ; Safe holding buffer for trailing 128B records
 
 stack:          DS      256
 stackend:       EQU     $
